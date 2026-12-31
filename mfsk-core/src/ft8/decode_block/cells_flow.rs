@@ -562,7 +562,7 @@ const CLEAN_HARD_ERRORS: u32 = 5;
 /// tones, and its place had 1 hard error to its copies' 0 (2026-12-06, 24 dB apart in energy); measured at both cases, neither the tones' contrast with the
 /// other seven, the Costas symbols' energy or contrast, nor the DT tells the places apart, so the errors decide only between decodes that are not clean. The
 /// 3 dB margin is not tuned: the cases it was made for are 21 and 24 dB apart.
-fn keep_stronger(
+pub(super) fn keep_stronger(
     cells: &HalfDbCells,
     tables: &CellTables,
     known: &mut Vec<Found>,

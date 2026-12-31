@@ -949,7 +949,7 @@ pub fn sic_passes_with_known<A: PcmSource>(
 /// cover, from a whole number of half symbols (the chunks fall where they fall over the whole slot: from elsewhere 5 of the 60 slots' decodes moved). A
 /// round's frequencies are corrected by its source's `finish`, as the streamed pass corrects them all. Rounds in a slot: the depth of the overlap (a few),
 /// not the number of signals.
-fn subtract_in_turn(
+pub(super) fn subtract_in_turn(
     audio: &mut [i16],
     rate: Ft8Rate,
     sigs: &mut [SubSig],
@@ -1010,6 +1010,73 @@ fn subtract_in_turn(
     }
 }
 
+/// A second fit of the signals at their frequency-corrected positions.
+/// Approximate subtractft8's 1/3 s Hann window at 10 ms intervals. This
+/// makes its cost independent of the audio rate except for mixing and
+/// interpolation. The filter is normalized at the ends of each frame.
+#[cfg(feature = "cells-ap")]
+pub(super) fn subtract_hann(pcm: &mut [i16], signals: &[SubSig]) {
+    const HOP: usize = 80;
+    const N: usize = NN * 16;
+    const TAPS: usize = 17;
+    let mut phases = vec![0; 16 * HOP];
+    let tabs = Tabs::new(8000, 16 * HOP, &mut phases);
+    let weights: [f32; TAPS] = core::array::from_fn(|i| {
+        0.5 + 0.5 * (core::f32::consts::TAU * 3.0 * i as f32 / 100.0).cos()
+    });
+    let mut bins = vec![(0.0f32, 0.0f32, 0usize); N];
+    let mut amp = vec![(0.0f32, 0.0f32); N];
+    for sig in signals {
+        let mut phase = 0u32;
+        for (j, bin) in bins.iter_mut().enumerate() {
+            *bin = (0.0, 0.0, 0);
+            for n in j * HOP..(j + 1) * HOP {
+                if let Some(&x) = pcm.get((sig.t0 + n as i64) as usize) {
+                    let (c, s) = tabs.psc(phase);
+                    bin.0 += c * x as f32;
+                    bin.1 += s * x as f32;
+                    bin.2 += 1;
+                }
+                phase = phase.wrapping_add(tabs.ph_inc(
+                    sig,
+                    j / 16,
+                    tabs.gidx[n % (16 * HOP)] as usize,
+                ));
+            }
+        }
+        for (j, out) in amp.iter_mut().enumerate() {
+            let mut re = 0.0;
+            let mut im = 0.0;
+            let mut norm = 0.0;
+            for k in j.saturating_sub(TAPS - 1)..(j + TAPS).min(N) {
+                let w = weights[k.abs_diff(j)];
+                re += bins[k].0 * w;
+                im += bins[k].1 * w;
+                norm += bins[k].2 as f32 * w;
+            }
+            let scale = 2.0 / norm.max(1.0);
+            *out = (re * scale, im * scale);
+        }
+        phase = 0;
+        for n in 0..N * HOP {
+            if let Some(x) = pcm.get_mut((sig.t0 + n as i64) as usize) {
+                let at = n + HOP / 2;
+                let a = amp[(at / HOP).saturating_sub(1)];
+                let b = amp[(at / HOP).min(N - 1)];
+                let t = (at % HOP) as f32 / HOP as f32;
+                let (c, s) = tabs.psc(phase);
+                let fit = c * (a.0 + t * (b.0 - a.0)) + s * (a.1 + t * (b.1 - a.1));
+                *x = (*x as f32 - fit).round() as i16;
+            }
+            phase = phase.wrapping_add(tabs.ph_inc(
+                sig,
+                n / (16 * HOP),
+                tabs.gidx[n % (16 * HOP)] as usize,
+            ));
+        }
+    }
+}
+
 /// Carriers closer than this are fitted one after the other by [`subtract_in_turn`]. Their tones span 50 Hz (8 of 6.25 Hz), but the 60 slots
 /// (2 passes, +10 dB refined) gave 1 236 at 60 Hz, 1 236 at 100, 1 242 at 200, 1 243 at 400 and 1 246 in turn for every signal: 200 Hz.
 const OVERLAP_HZ: f32 = 200.0;
@@ -1037,7 +1104,7 @@ fn frame_power(x: &[i16], at: usize, f0: f32, tones: &[u8; NN], fs: f32, nsps: u
 }
 
 /// `sigs[sig_from + i]` refined ([`refine_one`]) for each `known[i]` at `thr` dB or more.
-fn refine_places<A: PcmSource>(
+pub(super) fn refine_places<A: PcmSource>(
     src: &mut A,
     known: &[Found],
     sig_from: usize,
@@ -1081,7 +1148,7 @@ fn refine_one<A: PcmSource>(src: &mut A, sg: &mut SubSig, fs: f32) {
 }
 
 /// For each decode from `from` on: its place by [`View::refine`] (the decode reports it) and a [`SubSig`] for the next pass's subtraction.
-fn add_signals(
+pub(super) fn add_signals(
     known: &mut [Found],
     from: usize,
     view: &View<'_>,
@@ -1383,6 +1450,18 @@ mod tests {
 
     fn energy(x: &[i16]) -> f64 {
         x.iter().map(|&v| (v as f64) * (v as f64)).sum()
+    }
+
+    #[cfg(feature = "cells-ap")]
+    #[test]
+    fn hann_fit_suppresses_clean_and_partially_recorded_signals() {
+        for dt in [-0.8, 0.3, 2.3] {
+            let (audio, signals) = slot(&[("CQ", "K1ABC", "FN42", 1543.7, dt, 8000)]);
+            let mut fitted = audio.clone();
+            subtract_hann(&mut fitted, &signals);
+            let ratio = energy(&fitted) / energy(&audio);
+            assert!(ratio < 0.01, "DT {dt}, residual energy fraction {ratio}");
+        }
     }
 
     /// dB of the residual's energy against the original's, over the span of the signal that starts at sample `t0`.

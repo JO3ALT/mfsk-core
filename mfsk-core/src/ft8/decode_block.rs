@@ -83,6 +83,10 @@ mod cells_options;
 mod cells_producer;
 #[cfg(feature = "cells-flow")]
 mod coarse_lib;
+#[cfg(feature = "cells-ap")]
+mod deep;
+#[cfg(feature = "cells-ap")]
+pub use deep::decode_deep;
 #[cfg(feature = "cells-flow")]
 mod ft8dec_sic;
 #[cfg(feature = "cells-flow")]

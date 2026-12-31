@@ -21,7 +21,7 @@ use crate::ft8::decode::{DecodeDepth, DecodeResult};
 use super::cells_flow::{CELLS_D_MIN_SCORE, CellTables, CellsWorker, Found, SnrBaseline};
 use super::coarse_lib::coarse_sync_gated_cells;
 use super::coarse_sync::GatedSearch;
-use super::ft8dec_sic::{SicStorage, sic_passes, sic_passes_osd, sic_signal_capacity};
+use super::ft8dec_sic::{SicStorage, sic_passes_with, sic_signal_capacity};
 use super::pre_bp_gate::{BpGate, CELLS_GATE_OSD};
 use super::process_candidates::Ft8BpScratch;
 use super::types::{Ft8Rate, OsdSeeds};
@@ -71,6 +71,9 @@ pub struct CellsOptions {
     /// Candidates the search keeps (at least [`max_cand`](Self::max_cand)): the round decodes the first `max_cand`, a SIC's later passes and the tail read the rest
     /// ([`search`](Self::search)).
     pub search_keep: usize,
+    /// Optional QSO context for a bounded search around the partner's last position.
+    #[cfg(feature = "cells-ap")]
+    pub ap_context: Option<super::ApContext>,
 }
 
 impl SicOptions {
@@ -167,6 +170,8 @@ impl CellsOptions {
 
     /// What [`decode_block_cells`](super::decode_block_cells) does: 30 candidates, the `d` floor, no gate, no OSD, no SIC.
     pub const PLAIN: Self = Self {
+        #[cfg(feature = "cells-ap")]
+        ap_context: None,
         max_cand: 30,
         d_min_score: CELLS_D_MIN_SCORE,
         gate: None,
@@ -182,6 +187,8 @@ impl CellsOptions {
     /// seeds `a` and `d`. P1's window ([`p1_window`](Self::p1_window)) is this at 24 candidates.
     pub const fn p0_window() -> Self {
         Self {
+            #[cfg(feature = "cells-ap")]
+            ap_context: None,
             max_cand: 30,
             d_min_score: CELLS_D_MIN_SCORE,
             gate: Some(&CELLS_GATE_OSD),
@@ -282,32 +289,30 @@ pub fn decode_block_cells_with<S: AudioSample>(
     let mut bp = Box::new(Ft8BpScratch::new());
     let mut worker = CellsWorker::new(&mut cs, &mut bp, &tables).with_options(options);
     let depth = options.depth();
+    #[cfg(feature = "cells-ap")]
+    worker.set_ap_context(options.ap_context.filter(|ctx| {
+        ctx.freq_hz().is_finite()
+            && (search.freq_min..=search.freq_max).contains(&ctx.freq_hz())
+            && ctx.dt_sec().is_finite()
+    }));
+
+    let mut round = |cells: &super::HalfDbCells, cands: &[_], max_cand, known: &mut Vec<Found>| {
+        let min_shift = super::cells_flow::RETRY_MIN_SHIFT;
+        match options.osd {
+            OsdOptions::Capped { k, .. } => {
+                worker.decode_round_osd(cells, cands, max_cand, depth, min_shift, known, k);
+            }
+            _ => {
+                worker.decode_round(cells, cands, max_cand, depth, min_shift, known);
+            }
+        }
+        #[cfg(feature = "cells-ap")]
+        worker.decode_partner(cells, depth, min_shift, known);
+    };
     let results = match options.sic {
         None => {
-            let mut known: Vec<Found> = Vec::new();
-            match options.osd {
-                OsdOptions::Capped { k, .. } => {
-                    worker.decode_round_osd(
-                        &cells,
-                        &cands,
-                        options.max_cand,
-                        depth,
-                        super::cells_flow::RETRY_MIN_SHIFT,
-                        &mut known,
-                        k,
-                    );
-                }
-                _ => {
-                    worker.decode_round(
-                        &cells,
-                        &cands,
-                        options.max_cand,
-                        depth,
-                        super::cells_flow::RETRY_MIN_SHIFT,
-                        &mut known,
-                    );
-                }
-            }
+            let mut known = Vec::new();
+            round(&cells, &cands, options.max_cand, &mut known);
             let base = SnrBaseline::new(&cells, &tables);
             for f in &mut known {
                 base.apply(&cells, &tables, f);
@@ -317,35 +322,18 @@ pub fn decode_block_cells_with<S: AudioSample>(
         Some(sic) => {
             let mut storage =
                 SicStorage::new(rate, sic_signal_capacity(options.max_cand, sic.passes));
-            match options.osd {
-                OsdOptions::Capped { k, .. } => sic_passes_osd(
-                    &mut SliceSource(audio),
-                    rate,
-                    search,
-                    options.max_cand,
-                    depth,
-                    sic.passes,
-                    &cands,
-                    &mut cells,
-                    &tables,
-                    &mut worker,
-                    &mut scratch_for(&mut storage, sic),
-                    k,
-                ),
-                _ => sic_passes(
-                    &mut SliceSource(audio),
-                    rate,
-                    search,
-                    options.max_cand,
-                    depth,
-                    sic.passes,
-                    &cands,
-                    &mut cells,
-                    &tables,
-                    &mut worker,
-                    &mut scratch_for(&mut storage, sic),
-                ),
-            }
+            sic_passes_with(
+                &mut SliceSource(audio),
+                rate,
+                search,
+                options.max_cand,
+                sic.passes,
+                &cands,
+                &mut cells,
+                &tables,
+                &mut scratch_for(&mut storage, sic),
+                round,
+            )
         }
     };
     Some(results)
