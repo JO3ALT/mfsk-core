@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CONFIG>
+  <ProjectOptions>
+    <Version Value="12"/>
+    <General>
+      <Flags><MainUnitHasCreateFormStatements Value="True"/></Flags>
+      <MainUnit Value="0"/>
+      <Title Value="FT8 Offline Demo"/>
+    </General>
+    <RequiredPackages Count="1"><Item1><PackageName Value="LCL"/></Item1></RequiredPackages>
+    <Units Count="2">
+      <Unit0><Filename Value="ft8demo.lpr"/><IsPartOfProject Value="True"/></Unit0>
+      <Unit1><Filename Value="consolewindow.pas"/><IsPartOfProject Value="True"/><ComponentName Value="Console"/><HasResources Value="True"/><ResourceBaseClass Value="Form"/><UnitName Value="ConsoleWindow"/></Unit1>
+    </Units>
+  </ProjectOptions>
+  <CompilerOptions>
+    <Version Value="11"/>
+    <Target><Filename Value="ft8demo"/></Target>
+    <SearchPaths><UnitOutputDirectory Value="lib/demo/$(TargetCPU)-$(TargetOS)"/></SearchPaths>
+  </CompilerOptions>
+</CONFIG>

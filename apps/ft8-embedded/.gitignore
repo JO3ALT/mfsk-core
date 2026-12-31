@@ -1,0 +1,17 @@
+/target/
+/server.conf
+/lotw_entities.csv
+*.level
+*.adi
+qso.csv*
+exchange-*.log
+/lazarus/lib/
+/lazarus/backup/
+/lazarus/ft8console.ini
+/lazarus/*.setup.conf
+*.exe
+/lazarus/ft8console
+/lazarus/ft8demo
+*.lps
+*.res
+!Cargo.lock

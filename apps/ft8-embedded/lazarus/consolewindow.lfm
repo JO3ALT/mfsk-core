@@ -1,0 +1,360 @@
+object Console: TFt8Console
+  Left = 0
+  Top = 0
+  Width = 820
+  Height = 830
+  Caption = 'FT8 Console'
+  ClientWidth = 820
+  ClientHeight = 830
+  Position = poScreenCenter
+  OnShow = FormShown
+  OnClose = FormClosing
+  object BandBar: TPanel
+    Left = 0
+    Top = 0
+    Width = 820
+    Height = 38
+    Align = alTop
+    BevelOuter = bvNone
+    TabOrder = 0
+    object BandBox: TComboBox
+      Left = 0
+      Top = 4
+      Width = 110
+      Height = 28
+      Style = csDropDownList
+      TabOrder = 0
+      OnChange = BandChange
+      OnMouseWheel = DialWheel
+    end
+    object FrequencyBox: TComboBox
+      Left = 112
+      Top = 4
+      Width = 141
+      Height = 28
+      Style = csDropDownList
+      TabOrder = 1
+      OnChange = FrequencyChange
+      OnMouseWheel = DialWheel
+    end
+    object ReadDialButton: TButton
+      Left = 255
+      Top = 2
+      Width = 80
+      Height = 34
+      Caption = 'Read freq'
+      Hint = 'Read the frequency from the radio.'
+      ShowHint = True
+      TabOrder = 2
+      OnClick = ReadDialClick
+    end
+    object ConfirmedDialLabel: TLabel
+      Left = 342
+      Top = 10
+      Width = 200
+      Height = 20
+      Caption = 'RX dial: —'
+    end
+    object SetupButton: TButton
+      Left = 484
+      Top = 2
+      Width = 116
+      Height = 34
+      TabOrder = 4
+      Caption = 'Setup'
+      OnClick = SetupClick
+    end
+    object DialLabel: TLabel
+      Left = 607
+      Top = 10
+      Width = 79
+      Height = 20
+      AutoSize = False
+      Caption = 'TX RF (Hz)'
+      Anchors = [akTop, akRight]
+    end
+    object TxRfEdit: TEdit
+      Left = 690
+      Top = 4
+      Width = 124
+      Height = 28
+      Anchors = [akTop, akRight]
+      ReadOnly = True
+      Text = '—'
+      TabOrder = 3
+    end
+  end
+  object DeviceBar: TPanel
+    Left = 0
+    Top = 38
+    Width = 820
+    Height = 38
+    Align = alTop
+    BevelOuter = bvNone
+    TabOrder = 1
+    object MonitorButton: TButton
+      Left = 0
+      Top = 2
+      Width = 148
+      Height = 34
+      TabOrder = 0
+      Caption = 'Monitor'
+      OnClick = MonitorClick
+    end
+    object WaterfallButton: TButton
+      Left = 148
+      Top = 2
+      Width = 148
+      Height = 34
+      TabOrder = 1
+      Caption = 'Waterfall'
+      OnClick = WaterfallClick
+    end
+    object TxParityButton: TSpeedButton
+      Left = 296
+      Top = 2
+      Width = 148
+      Height = 34
+      AllowAllUp = True
+      GroupIndex = 1
+      Caption = '15/45'
+      Hint = 'Pressed: TX at 15/45 s. Released: TX at 0/30 s.'
+      ShowHint = True
+      OnClick = TxParityClick
+    end
+    object TuneButton: TButton
+      Left = 444
+      Top = 2
+      Width = 148
+      Height = 34
+      TabOrder = 3
+      Caption = 'Tune test'
+      Enabled = False
+      OnClick = TuneClick
+    end
+    object InputLabel: TLabel
+      Left = 598
+      Top = 10
+      Caption = 'Input 50%'
+    end
+    object InputSlider: TTrackBar
+      Left = 670
+      Top = 3
+      Width = 148
+      Height = 32
+      Max = 100
+      Position = 50
+      TickStyle = tsNone
+      OnChange = InputChange
+    end
+  end
+  object Bar: TPanel
+    Left = 0
+    Top = 76
+    Width = 820
+    Height = 40
+    Align = alTop
+    BevelOuter = bvNone
+    TabOrder = 2
+    object CQButton: TButton
+      Left = 148
+      Top = 2
+      Width = 148
+      Height = 34
+      TabOrder = 0
+      Caption = 'Call CQ'
+      OnClick = CQClick
+    end
+    object HaltButton: TSpeedButton
+      Left = 296
+      Top = 2
+      Width = 148
+      Height = 34
+      Caption = 'Halt TX'
+      OnClick = StopClick
+      OnPaint = TxButtonPaint
+    end
+    object ResetButton: TButton
+      Left = 444
+      Top = 2
+      Width = 148
+      Height = 34
+      TabOrder = 2
+      Caption = 'Reset RX'
+      OnClick = ResetClick
+    end
+    object ArmButton: TSpeedButton
+      Left = 0
+      Top = 2
+      Width = 148
+      Height = 34
+      Caption = 'Enable TX'
+      OnClick = ArmClick
+      OnPaint = TxButtonPaint
+    end
+    object PowerLabel: TLabel
+      Left = 598
+      Top = 1
+      Caption = 'Output 10%'
+    end
+    object OneQsoBox: TCheckBox
+      Left = 598
+      Top = 18
+      Width = 68
+      Height = 19
+      Caption = '1QSO'
+      Enabled = False
+      Hint = 'Checked: stop after one contact. Cleared: return to CQ automatically.'
+      ShowHint = True
+      TabOrder = 4
+      OnClick = OneQsoClick
+    end
+    object PowerSlider: TTrackBar
+      Left = 670
+      Top = 3
+      Width = 148
+      Height = 32
+      Max = 100
+      Position = 10
+      TickStyle = tsNone
+      OnChange = PowerChange
+    end
+  end
+  object PlanPane: TPanel
+    Left = 0
+    Top = 778
+    Width = 820
+    Height = 52
+    Align = alBottom
+    BevelOuter = bvNone
+    TabOrder = 3
+    object TxLabel: TLabel
+      Left = 0
+      Top = 0
+      Width = 820
+      Height = 20
+      Caption = 'TX: —'
+      Align = alTop
+    end
+    object StatusLabel: TLabel
+      Left = 0
+      Top = 32
+      Width = 820
+      Height = 20
+      Caption = 'Server:'
+      Align = alBottom
+    end
+  end
+  object LeftPane: TPanel
+    Left = 0
+    Top = 116
+    Width = 348
+    Height = 662
+    Align = alLeft
+    BevelOuter = bvNone
+    TabOrder = 4
+    object RxHeading: TLabel
+      Left = 0
+      Top = 0
+      Width = 348
+      Height = 20
+      Caption = 'RX | Decoded messages'
+      Align = alTop
+    end
+    object RxList: TListBox
+      Left = 0
+      Top = 20
+      Width = 348
+      Height = 642
+      Align = alClient
+      Font.Name = 'Consolas'
+      ItemHeight = 18
+      ParentFont = False
+      Style = lbOwnerDrawFixed
+      TabOrder = 0
+      OnDblClick = SelectClick
+      OnDrawItem = DrawRxItem
+    end
+  end
+  object Split: TSplitter
+    Left = 348
+    Top = 116
+    Width = 5
+    Height = 662
+    Align = alLeft
+  end
+  object RightPane: TPanel
+    Left = 353
+    Top = 116
+    Width = 467
+    Height = 662
+    Align = alClient
+    BevelOuter = bvNone
+    TabOrder = 5
+    object SequenceHeading: TLabel
+      Left = 0
+      Top = 0
+      Width = 467
+      Height = 20
+      Caption = 'Sequence | TX and RX within ±50 Hz'
+      Align = alTop
+    end
+    object SequenceGrid: TStringGrid
+      Left = 0
+      Top = 20
+      Width = 467
+      Height = 396
+      Align = alClient
+      ColCount = 5
+      FixedCols = 0
+      FixedRows = 1
+      RowCount = 2
+      ScrollBars = ssVertical
+      OnPrepareCanvas = PrepareSequenceCell
+      OnDrawCell = DrawSequenceCell
+      OnResize = ResizeMessageColumns
+      TabOrder = 0
+    end
+    object ProgressPane: TPanel
+      Left = 0
+      Top = 416
+      Width = 467
+      Height = 246
+      Align = alBottom
+      BevelOuter = bvNone
+      TabOrder = 1
+      object ProgressHeading: TLabel
+        Left = 0
+        Top = 4
+        Width = 467
+        Height = 24
+        Caption = 'Exchange sequence'
+        Align = alTop
+      end
+      object ProgressGrid: TStringGrid
+        Left = 0
+        Top = 24
+        Width = 467
+        Height = 222
+        Align = alClient
+        ColCount = 2
+        FixedCols = 0
+        FixedRows = 1
+        RowCount = 2
+        DefaultRowHeight = 24
+        OnResize = ResizeMessageColumns
+        TabOrder = 0
+      end
+    end
+  end
+  object PollTimer: TTimer
+    Enabled = False
+    Interval = 750
+    OnTimer = PollStatus
+  end
+  object LiveTimer: TTimer
+    Enabled = False
+    Interval = 90
+    OnTimer = PollLive
+  end
+end

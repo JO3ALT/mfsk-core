@@ -1,0 +1,13 @@
+[server]
+host=127.0.0.1
+port=14532
+token=replace-with-a-private-token
+; Started with the console when no local server is running. Paths are relative to this file.
+exe=..\target\release\ft8-server.exe
+config=..\server.conf
+
+; Optional: rigctld started and ended with the console. port must match -t in args.
+[rigctld]
+exe=C:\hamlib\bin\rigctld.exe
+args=-m <model> -r COM7 -s 38400 -P RIG -T 127.0.0.1 -t 4532
+port=4532

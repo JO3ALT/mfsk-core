@@ -1,0 +1,505 @@
+use ft8_embedded::sequence::{AutoSeq, Exchange, Sequencer, Settings};
+use ft8_embedded::{DecodedMessage, SLOT_SAMPLES, SlotResult, encode};
+
+fn settings(exchange: Exchange<'_>) -> Settings<'_> {
+    Settings {
+        call: "JA1ABC",
+        grid: "PM95",
+        exchange,
+        auto_seq: AutoSeq::StrongestCaller,
+        answer_cq: false,
+        single_shot: true,
+        max_repeats: 3,
+        tx_frequency_hz: 1500.0,
+    }
+}
+
+fn row(text: &str, snr_db: f32, freq_hz: f32) -> DecodedMessage {
+    DecodedMessage {
+        text: text.into(),
+        snr_db,
+        freq_hz,
+    }
+}
+
+fn rx(qso: &mut Sequencer<'_>, text: &str) {
+    qso.receive(&SlotResult {
+        messages: vec![row(text, -12.0, 1470.0)],
+    });
+}
+
+fn send(qso: &mut Sequencer<'_>, text: &str) {
+    let plan = qso.next_tx().unwrap();
+    assert_eq!(plan.text, text);
+    encode(&plan.text, plan.frequency_hz, &mut vec![0; SLOT_SAMPLES]).unwrap();
+    qso.transmitted();
+}
+
+#[test]
+fn nyp_completes_only_after_both_names() {
+    let mut qso = Sequencer::new(settings(Exchange::NewYearParty { name: "TARO" })).unwrap();
+    qso.start_cq();
+    send(&mut qso, "CQ NP JA1ABC PM95");
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    rx(&mut qso, "OTH/HANA 73");
+    assert!(qso.take_contact().is_none());
+    rx(&mut qso, "XYZ/JIRO 73");
+    assert!(qso.take_contact().is_none());
+    send(&mut qso, "OP TARO 73");
+    let contact = qso.take_contact().unwrap();
+    assert_eq!(contact.name.as_deref(), Some("JIRO"));
+    assert_eq!(contact.received_report, -8);
+    assert!(qso.next_tx().is_none());
+}
+
+#[test]
+fn standard_prefers_the_stronger_direct_caller() {
+    let mut qso = Sequencer::new(settings(Exchange::Standard)).unwrap();
+    qso.start_cq();
+    qso.receive(&SlotResult {
+        messages: vec![
+            row("JA1ABC JA3XYZ PM74", -18.0, 1440.0),
+            row("JA1ABC JA2XYZ PM84", -9.0, 1470.0),
+        ],
+    });
+    send(&mut qso, "JA2XYZ JA1ABC -09");
+    rx(&mut qso, "JA1ABC JA2XYZ R-08");
+    send(&mut qso, "JA2XYZ JA1ABC RR73");
+    assert_eq!(qso.take_contact().unwrap().call, "JA2XYZ");
+    rx(&mut qso, "JA1ABC JA2XYZ 73");
+    assert!(qso.next_tx().is_none());
+}
+
+fn at_rr73<'a>(mut s: Settings<'a>, single_shot: bool) -> Sequencer<'a> {
+    use ft8_embedded::sequence::QsoOptions;
+    s.single_shot = single_shot;
+    let options = QsoOptions {
+        final_repeats: Some(1),
+        ..QsoOptions::default()
+    };
+    let mut qso = Sequencer::with_options(s, options).unwrap();
+    qso.start_cq();
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    assert!(qso.take_contact().is_none());
+    send(&mut qso, "JA3XYZ JA1ABC RR73");
+    assert_eq!(qso.take_contact().unwrap().received_report, -8);
+    qso
+}
+
+#[test]
+fn rr73_is_resent_on_request_without_a_second_contact() {
+    let mut qso = at_rr73(settings(Exchange::Standard), true);
+    assert!(qso.next_tx().is_none());
+    for _ in 0..3 {
+        rx(&mut qso, "JA1ABC JA3XYZ R-08");
+        send(&mut qso, "JA3XYZ JA1ABC RR73");
+        assert!(qso.take_contact().is_none());
+        assert!(qso.next_tx().is_none());
+    }
+    // max_repeats bounds the resends.
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    assert!(qso.next_tx().is_none());
+
+    let mut qso = at_rr73(settings(Exchange::Standard), true);
+    qso.stop();
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    assert!(qso.next_tx().is_none());
+}
+
+#[test]
+fn rr73_resend_interrupts_and_then_resumes_continuous_cq() {
+    let mut s = settings(Exchange::Standard);
+    s.auto_seq = AutoSeq::StrongestCaller;
+    let mut qso = at_rr73(s, false);
+    send(&mut qso, "CQ JA1ABC PM95");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RR73");
+    assert_eq!(qso.next_tx().unwrap().text, "CQ JA1ABC PM95");
+}
+
+#[test]
+fn continuous_cq_survives_timeouts_and_one_contact_mode_stops() {
+    let mut s = settings(Exchange::Standard);
+    s.single_shot = false;
+    let mut qso = Sequencer::new(s).unwrap();
+    qso.start_cq();
+    for _ in 0..300 {
+        send(&mut qso, "CQ JA1ABC PM95");
+    }
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    for _ in 0..3 {
+        send(&mut qso, "JA3XYZ JA1ABC -12");
+    }
+    assert!(qso.take_contact().is_none());
+    // Switching to one contact lets the current run finish, then stops.
+    qso.set_single_shot(true);
+    for _ in 0..3 {
+        send(&mut qso, "CQ JA1ABC PM95");
+    }
+    assert!(qso.idle() && qso.next_tx().is_none());
+}
+
+#[test]
+fn nyp_waits_for_the_peer_name_after_the_last_own_name() {
+    use ft8_embedded::sequence::QsoOptions;
+    for heard in [true, false] {
+        let options = QsoOptions {
+            final_repeats: Some(1),
+            ..QsoOptions::default()
+        };
+        let exchange = Exchange::NewYearParty { name: "TARO" };
+        let mut qso = Sequencer::with_options(settings(exchange), options).unwrap();
+        assert!(qso.select(&row("CQ NP JA3XYZ PM74", -12.0, 1470.0)));
+        send(&mut qso, "JA3XYZ JA1ABC -12");
+        rx(&mut qso, "JA1ABC JA3XYZ R-08");
+        send(&mut qso, "JA3XYZ JA1ABC RRR");
+        send(&mut qso, "OP TARO 73");
+        assert!(qso.next_tx().is_none() && !qso.idle());
+        rx(&mut qso, "CQ JA9ZZZ PM86");
+        if heard {
+            rx(&mut qso, "OP JIRO 73");
+            assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
+        } else {
+            for _ in 0..2 {
+                rx(&mut qso, "CQ JA9ZZZ PM86");
+                assert!(qso.take_contact().is_none());
+            }
+            rx(&mut qso, "CQ JA9ZZZ PM86");
+            // The reports were confirmed, so the contact is kept without a name.
+            let contact = qso.take_contact().unwrap();
+            assert_eq!((contact.received_report, contact.name), (-8, None));
+        }
+        assert!(qso.idle());
+    }
+}
+
+#[test]
+fn answer_after_the_last_repeat_resumes_the_contact() {
+    // On the air, BG2ABC answered right after our third and last call.
+    for single_shot in [true, false] {
+        let mut options = settings(Exchange::Standard);
+        options.single_shot = single_shot;
+        let mut qso = Sequencer::new(options).unwrap();
+        assert!(qso.select(&row("CQ BG2ABC PN26", 2.0, 2188.0)));
+        for _ in 0..3 {
+            send(&mut qso, "BG2ABC JA1ABC +02");
+        }
+        assert_eq!(qso.next_tx().is_none(), single_shot);
+        assert_eq!(qso.late_answer_from(), Some("BG2ABC"));
+        rx(&mut qso, "CQ JA9ZZZ PM86");
+        rx(&mut qso, "JA1ABC JA9ZZZ R-01");
+        rx(&mut qso, "JA1ABC BG2ABC 73");
+        assert_eq!(qso.progress().peer_call, None);
+        rx(&mut qso, "JA1ABC BG2ABC R-15");
+        send(&mut qso, "BG2ABC JA1ABC RR73");
+        let contact = qso.take_contact().unwrap();
+        assert_eq!((contact.sent_report, contact.received_report), (2, -15));
+        assert_eq!(qso.late_answer_from(), None);
+    }
+}
+
+#[test]
+fn caller_after_the_last_cq_is_answered_until_stopped_or_expired() {
+    let after_cqs = || {
+        let mut qso = Sequencer::new(settings(Exchange::Standard)).unwrap();
+        qso.start_cq();
+        for _ in 0..3 {
+            send(&mut qso, "CQ JA1ABC PM95");
+        }
+        assert!(qso.next_tx().is_none());
+        qso
+    };
+    let mut qso = after_cqs();
+    rx(&mut qso, "CQ JA9ZZZ PM86");
+    assert!(qso.next_tx().is_none());
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+
+    let mut stopped = after_cqs();
+    stopped.stop();
+    rx(&mut stopped, "JA1ABC JA3XYZ PM74");
+    assert!(stopped.next_tx().is_none());
+
+    let mut expired = after_cqs();
+    for _ in 0..40 {
+        rx(&mut expired, "CQ JA9ZZZ PM86");
+    }
+    rx(&mut expired, "JA1ABC JA3XYZ PM74");
+    assert!(expired.next_tx().is_none());
+}
+
+#[test]
+fn clicked_row_continues_the_contact_as_if_just_received() {
+    let pick = |qso: &mut Sequencer<'_>, text: &str| qso.select_manually(&row(text, 5.0, 2188.0));
+
+    // Nothing known about the caller: its report is acknowledged at once.
+    let mut qso = Sequencer::new(settings(Exchange::Standard)).unwrap();
+    assert!(!pick(&mut qso, "JA1ABC BG2ABC RR73"));
+    assert!(pick(&mut qso, "JA1ABC BG2ABC R-15"));
+    send(&mut qso, "BG2ABC JA1ABC RR73");
+    let contact = qso.take_contact().unwrap();
+    assert_eq!((contact.sent_report, contact.received_report), (5, -15));
+    // Clicking the repeat sends RR73 again without a second log entry.
+    assert!(pick(&mut qso, "JA1ABC BG2ABC R-15"));
+    send(&mut qso, "BG2ABC JA1ABC RR73");
+    assert!(qso.take_contact().is_none());
+
+    // After a timeout the report we had sent is kept.
+    let mut qso = Sequencer::new(settings(Exchange::Standard)).unwrap();
+    assert!(qso.select(&row("CQ BG2ABC PN26", 2.0, 2188.0)));
+    for _ in 0..3 {
+        send(&mut qso, "BG2ABC JA1ABC +02");
+    }
+    assert!(pick(&mut qso, "JA1ABC BG2ABC -15"));
+    send(&mut qso, "BG2ABC JA1ABC R+02");
+    assert!(pick(&mut qso, "JA1ABC BG2ABC RR73"));
+    send(&mut qso, "BG2ABC JA1ABC 73");
+    let contact = qso.take_contact().unwrap();
+    assert_eq!((contact.sent_report, contact.received_report), (2, -15));
+
+    // The other messages behave as before.
+    assert!(pick(&mut qso, "JA1ABC JA3XYZ PM74"));
+    assert_eq!(qso.next_tx().unwrap().text, "JA3XYZ JA1ABC +05");
+    assert!(pick(&mut qso, "CQ JA7DOG QM09"));
+    assert_eq!(qso.next_tx().unwrap().text, "JA7DOG JA1ABC +05");
+    assert!(!pick(&mut qso, "JA7DOG JA3XYZ R-10"));
+}
+
+#[test]
+fn rrr_logs_once_even_when_no_73_arrives() {
+    use ft8_embedded::sequence::QsoOptions;
+    let options = QsoOptions {
+        send_rrr: true,
+        final_repeats: Some(2),
+        ..QsoOptions::default()
+    };
+    let mut qso = Sequencer::with_options(settings(Exchange::Standard), options).unwrap();
+    qso.start_cq();
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    assert!(qso.take_contact().is_some());
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    assert!(qso.take_contact().is_none());
+    assert!(qso.next_tx().is_none());
+}
+
+#[test]
+fn nyp_cq_search_and_retry_limit() {
+    let mut s = settings(Exchange::NewYearParty { name: "TARO" });
+    s.set_jtdx_preset(7).unwrap();
+    s.max_repeats = 2;
+    let mut qso = Sequencer::new(s).unwrap();
+    qso.start_cq();
+    rx(&mut qso, "CQ JA3XYZ PM74");
+    assert_eq!(qso.next_tx().unwrap().text, "CQ NP JA1ABC PM95");
+    rx(&mut qso, "CQ NYP JA3XYZ PM74");
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    rx(&mut qso, "JA1ABC JA3XYZ 73");
+    send(&mut qso, "OP TARO 73");
+    qso.receive(&SlotResult {
+        messages: vec![row("OP JIRO 73", -3.0, 1900.0)],
+    });
+    assert!(qso.take_contact().is_none());
+    send(&mut qso, "OP TARO 73");
+    assert!(qso.next_tx().is_none());
+    assert!(qso.take_contact().is_none());
+}
+
+#[test]
+fn timed_presets_rank_calls_without_committing_before_tx() {
+    let cq = row("CQ JA3XYZ PM74", 8.0, 1440.0);
+    let weak = row("JA1ABC JA2XYZ PM84", -14.0, 1470.0);
+    let strong = row("JA1ABC JA4XYZ PM64", -4.0, 1480.0);
+    for mode in [2, 6] {
+        let mut s = settings(Exchange::Standard);
+        s.set_jtdx_preset(mode).unwrap();
+        s.grid = "PM95AB";
+        let mut qso = Sequencer::new(s).unwrap();
+        qso.start_cq();
+        let slot = SlotResult {
+            messages: vec![cq.clone(), weak.clone(), strong.clone()],
+        };
+        qso.receive(&slot);
+        assert_eq!(qso.next_tx().unwrap().text, "CQ JA1ABC PM95");
+        assert_eq!(qso.best_caller(&slot.messages).unwrap().text, strong.text);
+        assert_eq!(
+            qso.best_caller(core::slice::from_ref(&cq)).is_some(),
+            mode == 6
+        );
+    }
+}
+
+#[test]
+fn nyp_eight_character_names_use_all_thirteen_characters() {
+    let mut qso = Sequencer::new(settings(Exchange::NewYearParty { name: "TAROYAMA" })).unwrap();
+    qso.start_cq();
+    rx(&mut qso, "JA1ABC JA3XYZ -08");
+    send(&mut qso, "JA3XYZ JA1ABC R-12");
+    rx(&mut qso, "JA1ABC JA3XYZ RRR");
+    rx(&mut qso, "OP JIROYAMA73");
+    send(&mut qso, "OP TAROYAMA73");
+    assert_eq!(
+        qso.take_contact().unwrap().name.as_deref(),
+        Some("JIROYAMA")
+    );
+}
+
+#[test]
+fn configured_cq_can_omit_grid_and_use_rrr() {
+    use ft8_embedded::sequence::QsoOptions;
+    let mut qso = Sequencer::with_options(
+        settings(Exchange::Standard),
+        QsoOptions {
+            cq_grid: false,
+            cq_scope: "DX",
+            send_rrr: true,
+            ..QsoOptions::default()
+        },
+    )
+    .unwrap();
+    qso.start_cq();
+    send(&mut qso, "CQ DX JA1ABC");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    // A new caller first sends their unacknowledged report.
+    assert_eq!(qso.next_tx().unwrap().text, "CQ DX JA1ABC");
+    rx(&mut qso, "JA1ABC JA3XYZ -08");
+    send(&mut qso, "JA3XYZ JA1ABC R-12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+}
+
+#[test]
+fn directed_cq_and_reply_grid_obey_worked_filter() {
+    use ft8_embedded::sequence::QsoOptions;
+    let mut s = settings(Exchange::Standard);
+    s.set_jtdx_preset(7).unwrap();
+    let mut qso = Sequencer::with_options(
+        s,
+        QsoOptions {
+            cq_scope: "JA",
+            reply_grid: true,
+            strict_cq_scope: true,
+            answer_worked: false,
+            ..QsoOptions::default()
+        },
+    )
+    .unwrap();
+    qso.remember_worked("JA3XYZ");
+    qso.start_cq();
+    rx(&mut qso, "CQ DX JA2ABC PM74");
+    rx(&mut qso, "CQ JA JA3XYZ PM74");
+    assert_eq!(qso.next_tx().unwrap().text, "CQ JA JA1ABC PM95");
+    rx(&mut qso, "CQ JA JA4ABC PM74");
+    send(&mut qso, "JA4ABC JA1ABC PM95");
+    rx(&mut qso, "JA1ABC JA4ABC -10");
+    send(&mut qso, "JA4ABC JA1ABC R-12");
+}
+
+fn nyp_at_rrr(single_shot: bool) -> Sequencer<'static> {
+    let mut s = settings(Exchange::NewYearParty { name: "TARO" });
+    s.single_shot = single_shot;
+    let options = ft8_embedded::sequence::QsoOptions {
+        final_repeats: Some(1),
+        ..Default::default()
+    };
+    let mut qso = Sequencer::with_options(s, options).unwrap();
+    qso.start_cq();
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    qso
+}
+
+#[test]
+fn nyp_reads_the_name_formats_heard_on_the_air() {
+    for (text, name) in [
+        ("OP JIRO 73", "JIRO"),
+        ("OP JIRO", "JIRO"),
+        ("OP JIRO HNY73", "JIRO"),
+        ("OP JIRO TU73", "JIRO"),
+        ("OP JIROKICHI73", "JIROKICHI"),
+        ("JIRO 73", "JIRO"),
+        ("TNX JIRO 73", "JIRO"),
+        ("73 OP JIRO", "JIRO"),
+        ("XYZ/JIRO 73", "JIRO"),
+        ("XYZ JIRO 73", "JIRO"),
+        ("JA3XYZ JIRO", "JIRO"),
+        ("XYZ 73", "XYZ"),
+    ] {
+        let mut qso = nyp_at_rrr(true);
+        rx(&mut qso, text);
+        send(&mut qso, "OP TARO 73");
+        let contact = qso.take_contact().expect(text);
+        assert_eq!(contact.name.as_deref(), Some(name), "{text}");
+    }
+    for text in [
+        "OTH/HANA 73",
+        "UR NAME ?",
+        "NAME PSE",
+        "TNX 73 GL",
+        "CQ NP JA9ZZZ",
+        "JA9ZZZ JA3XYZ -10",
+        "JA9ZZZ JA8AAA 73",
+        "JA1ABC JA3XYZ 73",
+        "HANA JIRO 73",
+    ] {
+        let mut qso = nyp_at_rrr(true);
+        rx(&mut qso, text);
+        send(&mut qso, "OP TARO 73");
+        assert!(qso.take_contact().is_none(), "{text}");
+    }
+}
+
+#[test]
+fn nyp_repeats_what_the_peer_missed() {
+    let mut qso = nyp_at_rrr(true);
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    send(&mut qso, "OP TARO 73");
+    rx(&mut qso, "UR NAME ?");
+    send(&mut qso, "OP TARO 73");
+    rx(&mut qso, "JA1ABC JA3XYZ RRR");
+    send(&mut qso, "OP TARO 73");
+    // Not for ever: the peer may never hear us.
+    rx(&mut qso, "JA1ABC JA3XYZ RRR");
+    assert!(qso.next_tx().is_none());
+    rx(&mut qso, "OP JIRO 73");
+    assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
+    assert!(qso.idle() && qso.take_contact().is_none());
+}
+
+#[test]
+fn nyp_keeps_the_contact_when_the_operator_moves_on() {
+    let next = row("CQ NP JA9ZZZ PM86", -5.0, 900.0);
+    for action in 0..3 {
+        let mut qso = nyp_at_rrr(false);
+        match action {
+            0 => qso.stop(),
+            1 => qso.start_cq(),
+            _ => assert!(qso.select_manually(&next)),
+        }
+        let contact = qso.take_contact().unwrap();
+        assert_eq!((contact.call.as_str(), contact.name), ("JA3XYZ", None));
+    }
+}
+
+#[test]
+fn nyp_operator_may_pick_any_cq_and_a_name_on_another_frequency() {
+    let mut qso = nyp_at_rrr(true);
+    assert!(qso.select_manually(&row("JIRO 73", -5.0, 2500.0)));
+    send(&mut qso, "OP TARO 73");
+    assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
+    for cq in ["CQ JA9ZZZ PM86", "CQ DX JA9ZZZ PM86"] {
+        assert!(qso.select_manually(&row(cq, -5.0, 900.0)));
+        send(&mut qso, "JA9ZZZ JA1ABC -05");
+    }
+}

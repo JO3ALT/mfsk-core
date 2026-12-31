@@ -1,0 +1,56 @@
+# Copy to server.conf and edit before starting the server.
+bind=127.0.0.1:14532
+token=replace-with-a-private-token
+call=JO3ALT
+grid=PM74
+mode=np
+name=TAROYAMA
+auto_seq=3
+single_shot=true
+max_repeats=3
+frequency_hz=1500
+log=qso.csv
+
+# Linux: ALSA device IDs from arecord -L / aplay -L.
+# Windows: audio_in takes a name from ft8-server.exe --list-audio-in. DirectShow
+# alternative names from older settings still work.
+# Windows: audio_out takes an exact name from ft8-server.exe --list-tune-audio and
+# requires rigctld, ptt_mode=3 and USB-D. Blank disables live transmission.
+audio_in=
+audio_out=
+# Windows: exercise TX timing and sequencing without audio output or PTT.
+# tx_test=true
+# Optional Windows Tune-only USB playback endpoint. List exact names with
+# ft8-server.exe --list-tune-audio. Real Tune needs rigctld with rig CAT PTT.
+# tune_audio_out=
+# Hamlib daemon (default VFO mode), for example 127.0.0.1:4532.
+rigctld=
+# 1: normal TX PTT, 3: data PTT on supported radios.
+ptt_mode=1
+# even: 00/30 UTC, odd: 15/45 UTC, any: next boundary.
+tx_parity=any
+
+# Station and QSO options. Remove '#' to override the defaults.
+# cq_grid=true
+# reply_grid=false
+# cq_scope=DX
+# send_rrr=false
+# strict_cq_scope=false
+# caller_priority=preset
+# search_cq=false
+# answer_worked=true
+# treat_73_as_cq=false
+# halt_if_peer_answers_other=false
+# cq_repeats=3
+# answer_cq_repeats=3
+# answer_call_repeats=3
+# roger_report_repeats=3
+# final_repeats=3
+
+# Added to the remarks column of the CSV log, up to 60 characters each.
+# ant=
+# rig=
+
+# Commands for testing without a radio (RX, TX, SENT, CAPTURE, PLAY). They can log
+# contacts that were never on the air: leave this out for real operation.
+# test_commands=false
