@@ -2,6 +2,7 @@ use super::{Server, devices, scale_input};
 use ft8_embedded::sequence::Transmission;
 use ft8_embedded::slot::{Action, SLOT_MS};
 use ft8_embedded::{SLOT_SAMPLES, encode};
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -31,8 +32,10 @@ pub(super) fn worker(state: &Mutex<Server<'_>>, shutdown: &AtomicBool) {
             }
         });
         while !shutdown.load(Ordering::Acquire) {
-            let (capture, tx) = {
+            let (capture, tx, abort) = {
                 let mut state = state.lock().expect("server mutex");
+                let abort = Arc::clone(&state.rx_abort);
+                abort.store(false, Ordering::Release);
                 state.disarm_without_console();
                 let live = match (state.audio_out, &state.rig) {
                     (Some(device), Some(rig)) if !state.tx_test => Some((
@@ -53,7 +56,7 @@ pub(super) fn worker(state: &Mutex<Server<'_>>, shutdown: &AtomicBool) {
                         .ok()
                         .and_then(|now| state.scheduler.poll(now, plan.is_some()))
                 };
-                match (action, state.audio_in, plan) {
+                let (capture, tx) = match (action, state.audio_in, plan) {
                     (Some(Action::Receive { slot }), Some(device), _) => {
                         state.activity = "RX";
                         state.automatic_error.clear();
@@ -75,7 +78,8 @@ pub(super) fn worker(state: &Mutex<Server<'_>>, shutdown: &AtomicBool) {
                         )
                     }
                     _ => (None, None),
-                }
+                };
+                (capture, tx, abort)
             };
             if let Some((slot, plan, revision, armed, live)) = tx {
                 if let Some((device, rig, ptt_mode, level)) = live {
@@ -111,13 +115,14 @@ pub(super) fn worker(state: &Mutex<Server<'_>>, shutdown: &AtomicBool) {
                     eprintln!("RX slot {number}: decode queue is full");
                     continue;
                 }
+                let stopped = || shutdown.load(Ordering::Acquire) || abort.load(Ordering::Acquire);
                 let result = (|| {
                     if let Some(rig) = rig {
                         rig.require_rx()?;
                         rig.restore_rx()?;
                     }
                     let mut first_chunk = true;
-                    devices::capture_chunks(device, cutoff, shutdown, |chunk| {
+                    devices::capture_chunks(device, cutoff, &stopped, |chunk| {
                         if first_chunk {
                             first_chunk = false;
                             eprintln!(
@@ -152,6 +157,10 @@ pub(super) fn worker(state: &Mutex<Server<'_>>, shutdown: &AtomicBool) {
                         );
                         let _ = tx.send(Audio::Complete);
                     }
+                    // The operator chose a station to call in this slot.
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted
+                            && abort.load(Ordering::Acquire) => {}
                     Err(error) => {
                         eprintln!("RX slot {number}: {error}");
                         if state.rx_generation == generation {
@@ -179,7 +188,9 @@ fn simulate_tx(
     revision: u64,
     armed: &AtomicBool,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(14);
+    let end_ms = slot * SLOT_MS + 14_000;
+    let left = end_ms.saturating_sub(devices::utc_ms().unwrap_or(end_ms));
+    let deadline = Instant::now() + Duration::from_millis(left);
     let mut pcm = vec![0; SLOT_SAMPLES];
     let waveform = encode(&plan.text, super::TX_AUDIO_CENTER_HZ, &mut pcm);
     if waveform.is_ok() {

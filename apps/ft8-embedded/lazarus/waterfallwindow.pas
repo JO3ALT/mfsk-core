@@ -219,11 +219,13 @@ begin
     Row := (NewestRow + I) mod HistoryRows;
     if BoundarySlot[Row] <> 0 then
     begin
-      Y := WaterfallTop + I * (Bottom - WaterfallTop) div HistoryRows;
+      { This is the first row of the slot. Newer rows are above it, so the line goes
+        under it, and the time above the line once there is room. }
+      Y := WaterfallTop + (I + 1) * (Bottom - WaterfallTop) div HistoryRows;
       Canvas.Line(0, Y, WidthPx, Y);
       LabelText := Format('%.2d s', [Integer(BoundarySlot[Row] mod 4) * 15]);
-      LabelY := EnsureRange(Y + 1, WaterfallTop, Bottom - Canvas.TextHeight(LabelText));
-      Canvas.TextOut(5, LabelY, LabelText);
+      LabelY := Y - Canvas.TextHeight(LabelText) - 1;
+      if LabelY >= WaterfallTop then Canvas.TextOut(5, LabelY, LabelText);
     end;
   end;
 

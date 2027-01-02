@@ -17,7 +17,10 @@ pub const TX_SAMPLES: usize = 107_200;
 const TX_LEAD_MS: u64 = 500;
 /// Keying later than this skips the slot. Up to TX_LEAD_MS the signal stays on
 /// time by trimming the lead-in; the rest is a DT of at most +0.5 s.
-const TX_LATE_LIMIT_MS: u64 = 1000;
+pub const TX_LATE_LIMIT_MS: u64 = 1000;
+/// Limit for a start in the middle of a slot: the missed part is left out, so
+/// that the rest is on time.
+pub const TX_MID_SLOT_LIMIT_MS: u64 = 7000;
 
 /// Set while the process is exiting, so playback ends and PTT is released.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -202,8 +205,8 @@ impl Rig {
         Ok(())
     }
 
-    /// Transmit slot PCM. `slot_guard` holds the slot start in UTC milliseconds
-    /// and the flag that cancels the transmission when cleared. `level` scales
+    /// Transmit slot PCM. `slot_guard` holds the slot start in UTC milliseconds,
+    /// how many milliseconds later it may still key, and the flag that cancels the transmission when cleared. `level` scales
     /// the audio in percent and may change while on the air.
     pub fn transmit(
         &self,
@@ -212,7 +215,7 @@ impl Rig {
         level: &AtomicU8,
         pcm: &[i16],
         dial_offset: i32,
-        slot_guard: Option<(u64, &AtomicBool)>,
+        slot_guard: Option<(u64, u64, &AtomicBool)>,
     ) -> io::Result<()> {
         // Opening the endpoint first means a missing device never keys the radio.
         #[cfg(windows)]
@@ -229,7 +232,7 @@ impl Rig {
         ptt_mode: u8,
         pcm: &[i16],
         dial_offset: i32,
-        slot_guard: Option<(u64, &AtomicBool)>,
+        slot_guard: Option<(u64, u64, &AtomicBool)>,
         player: impl FnOnce(&[i16], &mut dyn FnMut() -> bool) -> io::Result<()>,
     ) -> io::Result<()> {
         let _active = ActiveGuard::new();
@@ -264,14 +267,14 @@ impl Rig {
                     )));
                 }
             }
-            if let Some((start_ms, armed)) = slot_guard {
+            if let Some((start_ms, limit, armed)) = slot_guard {
                 if !armed.load(Ordering::Acquire) {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "automatic TX cancelled",
                     ));
                 }
-                if utc_ms()? > start_ms + TX_LATE_LIMIT_MS {
+                if utc_ms()? > start_ms + limit {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "TX slot deadline missed",
@@ -280,15 +283,26 @@ impl Rig {
             }
             self.ptt_on(ptt_mode)?;
             let skip = match slot_guard {
-                Some((start_ms, _)) => {
+                Some((start_ms, _, _)) => {
                     let late = utc_ms()?.saturating_sub(start_ms);
                     eprintln!("TX: keyed at +{late} ms");
-                    late.min(TX_LEAD_MS) as usize * 8
+                    if late > TX_LATE_LIMIT_MS {
+                        late as usize * 8
+                    } else {
+                        late.min(TX_LEAD_MS) as usize * 8
+                    }
                 }
                 None => 0,
             };
-            let armed = slot_guard.map(|(_, armed)| armed);
-            let played = player(&pcm[skip..], &mut || halted(armed));
+            let armed = slot_guard.map(|(_, _, armed)| armed);
+            let mut pcm = pcm.get(skip..).unwrap_or_default().to_vec();
+            if skip > TX_LEAD_MS as usize * 8 {
+                // Starting inside the signal: fade in over 20 ms against a click.
+                for (index, sample) in pcm.iter_mut().take(160).enumerate() {
+                    *sample = (i32::from(*sample) * index as i32 / 160) as i16;
+                }
+            }
+            let played = player(&pcm, &mut || halted(armed));
             if halted(armed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "TX halted"));
             }
@@ -410,14 +424,14 @@ const CAPTURE_SAMPLES: usize = 116_000;
 #[cfg(windows)]
 fn record(device: &str, samples: usize) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + Duration::from_secs(19);
-    record_windows(device, samples, samples, deadline, None, |_| {})
+    record_windows(device, samples, samples, deadline, &|| false, |_| {})
 }
 
 #[cfg(windows)]
 pub fn capture_chunks(
     device: &str,
     cutoff: Instant,
-    shutdown: &AtomicBool,
+    stopped: &dyn Fn() -> bool,
     on_chunk: impl FnMut(&[u8]),
 ) -> io::Result<Vec<u8>> {
     record_windows(
@@ -425,7 +439,7 @@ pub fn capture_chunks(
         CAPTURE_SAMPLES,
         ft8_embedded::EARLY_DECODE_SAMPLES,
         cutoff,
-        Some(shutdown),
+        stopped,
         on_chunk,
     )
 }
@@ -437,10 +451,9 @@ fn record_windows(
     samples: usize,
     required: usize,
     deadline: Instant,
-    shutdown: Option<&AtomicBool>,
+    stopped: &dyn Fn() -> bool,
     mut on_chunk: impl FnMut(&[u8]),
 ) -> io::Result<Vec<u8>> {
-    let stopped = || shutdown.is_some_and(|flag| flag.load(Ordering::Acquire));
     let mut recorder = super::wavein::Recorder::start(device)?;
     let mut raw = Vec::with_capacity(2 * samples);
     while raw.len() < 2 * samples
@@ -454,7 +467,7 @@ fn record_windows(
     if stopped() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,
-            "capture stopped for restart",
+            "capture stopped",
         ));
     }
     if raw.len() < 2 * required {
@@ -622,15 +635,21 @@ mod tests {
         let armed = AtomicBool::new(true);
         let start = utc_ms().unwrap() - 200;
         let pcm = vec![0; TX_SAMPLES];
-        rig.transmit_with(3, &pcm, 350, Some((start, &armed)), |pcm, _| {
-            {
-                let fake = fake.lock().unwrap();
-                assert_eq!((fake.ptt, fake.dial), (3, 14_074_350));
-            }
-            let skipped = TX_SAMPLES - pcm.len();
-            assert!((1600..=4000).contains(&skipped), "{skipped}");
-            Ok(())
-        })
+        rig.transmit_with(
+            3,
+            &pcm,
+            350,
+            Some((start, TX_LATE_LIMIT_MS, &armed)),
+            |pcm, _| {
+                {
+                    let fake = fake.lock().unwrap();
+                    assert_eq!((fake.ptt, fake.dial), (3, 14_074_350));
+                }
+                let skipped = TX_SAMPLES - pcm.len();
+                assert!((1600..=4000).contains(&skipped), "{skipped}");
+                Ok(())
+            },
+        )
         .unwrap();
         assert_receiving(&fake);
         let fake = fake.lock().unwrap();
@@ -647,6 +666,23 @@ mod tests {
             Op::SetFrequency(14_074_000),
         ];
         assert_eq!(set, expected);
+    }
+
+    #[test]
+    fn a_start_in_the_middle_of_the_slot_keeps_the_rest_on_time() {
+        let (rig, fake, _serial) = rig(radio());
+        let armed = AtomicBool::new(true);
+        let start = utc_ms().unwrap() - 4_000;
+        let pcm = vec![1000; TX_SAMPLES];
+        let guard = Some((start, TX_MID_SLOT_LIMIT_MS, &armed));
+        rig.transmit_with(3, &pcm, 0, guard, |pcm, _| {
+            let skipped = TX_SAMPLES - pcm.len();
+            assert!((32_000..=34_400).contains(&skipped), "{skipped}");
+            assert_eq!((pcm[0], pcm[160]), (0, 1000));
+            Ok(())
+        })
+        .unwrap();
+        assert_receiving(&fake);
     }
 
     #[test]
@@ -673,9 +709,13 @@ mod tests {
             let (rig, fake, _serial) = rig(Fake { mode, ..radio() });
             let armed = AtomicBool::new(is_armed);
             let start = utc_ms().unwrap() - late_ms;
-            let result = rig.transmit_with(3, &[0; 8000], 100, Some((start, &armed)), |_, _| {
-                panic!("must not play")
-            });
+            let result = rig.transmit_with(
+                3,
+                &[0; 8000],
+                100,
+                Some((start, TX_LATE_LIMIT_MS, &armed)),
+                |_, _| panic!("must not play"),
+            );
             assert_eq!(result.unwrap_err().kind(), kind);
             assert_receiving(&fake);
             assert!(!fake.lock().unwrap().log.contains(&Op::SetPtt(3)));
@@ -690,9 +730,13 @@ mod tests {
         });
         let armed = AtomicBool::new(true);
         let start = utc_ms().unwrap();
-        let result = rig.transmit_with(3, &[0; 8000], 100, Some((start, &armed)), |_, _| {
-            Err(error("audio failed"))
-        });
+        let result = rig.transmit_with(
+            3,
+            &[0; 8000],
+            100,
+            Some((start, TX_LATE_LIMIT_MS, &armed)),
+            |_, _| Err(error("audio failed")),
+        );
         assert_eq!(result.unwrap_err().to_string(), "audio failed");
         assert_receiving(&fake);
     }
@@ -705,7 +749,13 @@ mod tests {
         });
         let armed = AtomicBool::new(true);
         let start = utc_ms().unwrap();
-        let result = rig.transmit_with(3, &[0; 8000], 0, Some((start, &armed)), |_, _| Ok(()));
+        let result = rig.transmit_with(
+            3,
+            &[0; 8000],
+            0,
+            Some((start, TX_LATE_LIMIT_MS, &armed)),
+            |_, _| Ok(()),
+        );
         assert!(result.unwrap_err().to_string().starts_with(PTT_FAULT));
         assert!(KEYED.load(Ordering::SeqCst));
         rig.ptt_off().unwrap();

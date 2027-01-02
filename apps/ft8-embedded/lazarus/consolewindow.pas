@@ -80,6 +80,8 @@ type
     { Where the last transmission is shown, until it is known to have failed. }
     LastTxRow: Integer;
     PollActive, InitialDialPending: Boolean;
+    { Band of the received list, as the entry of BandBox plus 1; 0 is unknown. }
+    ShownBand: Integer;
     LastTxSlot, LastWaterfallSlot, DisplayedRxSlot, LastFinalRxSlot, DemoSent: string;
     RxSelections: TStringList;
     Dxcc: TDxccHighlights;
@@ -110,6 +112,8 @@ type
       Slot: Int64 = 0);
     procedure ClearSequence;
     procedure ClearReceived;
+    procedure EnableTx;
+    procedure ClearRows;
     procedure RemovePreview;
     procedure ShowProgress(const Mode, Stage, Acknowledgement, Repeats: string);
     procedure ShowDial(Hz: QWord);
@@ -589,7 +593,9 @@ begin
             SelectionKey := SlotId + ' ' + Fields[1];
             if EarlyRx then Inc(PreviewRows);
             RxSelections.Add(SelectionKey);
-            RxList.Items.Add(Format('%5s dB  %7s Hz  %s', [Fields[2], Fields[3], Fields[4]]));
+            { The object is 1 for the slots that start at 15 and 45 seconds. }
+            RxList.Items.AddObject(Format('%5s dB  %7s Hz  %s', [Fields[2], Fields[3], Fields[4]]),
+              TObject(PtrInt(StrToInt64Def(RxUtcSlot, 0) and 1)));
           end;
           Frequency := StrToFloatDef(Fields[3], -1000, NumberFormat);
           if (Target > 0) and (Abs(Frequency - Target) <= 50)
@@ -743,12 +749,13 @@ end;
 
 procedure TFt8Console.ArmClick(Sender: TObject);
 begin
-  if Armed then RunCommand('ARM_TX 0')
-  else
-  begin
-    if TxParity = 'any' then RunCommand('SET_TX_PARITY even');
-    RunCommand('ARM_TX 1');
-  end;
+  if Armed then RunCommand('ARM_TX 0') else EnableTx;
+end;
+
+procedure TFt8Console.EnableTx;
+begin
+  if TxParity = 'any' then RunCommand('SET_TX_PARITY even');
+  RunCommand('ARM_TX 1');
 end;
 
 { Native buttons ignore Color, so the active transmit controls are painted here. }
@@ -866,6 +873,9 @@ begin
       if Abs(Int64(BandPresets[I].Hz) - Int64(Hz))
           < Abs(Int64(BandPresets[Nearest].Hz) - Int64(Hz)) then Nearest := I;
     BandBox.ItemIndex := BandPresets[Nearest].Band;
+    { Stations of another band cannot be called on this one. }
+    if (ShownBand <> 0) and (ShownBand <> BandBox.ItemIndex + 1) then ClearRows;
+    ShownBand := BandBox.ItemIndex + 1;
     LoadBand;
     I := FrequencyBox.Items.IndexOfObject(TObject(PtrInt(Hz)));
     if I < 0 then
@@ -888,13 +898,20 @@ begin
 end;
 
 procedure TFt8Console.FrequencyChange(Sender: TObject);
-var Hz: QWord;
+var Hz: QWord; OldBand: Integer;
 begin
   if FrequencyBox.ItemIndex < 0 then Exit;
+  OldBand := ShownBand;
   Hz := QWord(PtrInt(FrequencyBox.Items.Objects[FrequencyBox.ItemIndex]));
   RunCommand('RIG_SET_FREQ ' + UIntToStr(Hz));
   { Refused, for example while transmitting: show the frequency still in use. }
   if (ConfirmedDial <> Hz) and (ConfirmedDial <> 0) then ShowDial(ConfirmedDial);
+  if (OldBand <> 0) and (ShownBand <> OldBand) then
+  begin
+    { A slot decoded just before the change may not have been shown yet. }
+    RunCommand('STATUS');
+    ClearRows;
+  end;
 end;
 
 { Turning the wheel over a focused list would retune the radio by accident. }
@@ -1073,6 +1090,8 @@ const
   { Not worked today on this band, and worked on another band only. }
   GreenColor = TColor($7DCD6E);
   LightGreenColor = TColor($D0F0CD);
+  { Received from 15 or 45 seconds on. }
+  OddSlotColor = TColor($ECECEC);
 
 procedure SetDecodeColors(ACanvas: TCanvas; Mark: TDxccMark; Shade: TWorkedMark = wmNone);
 begin
@@ -1198,7 +1217,8 @@ begin
     end
     else
     begin
-      Brush.Color := RxList.Color;
+      if RxList.Items.Objects[Index] <> nil then Brush.Color := OddSlotColor
+      else Brush.Color := RxList.Color;
       Font.Color := clWindowText;
     end;
     SetDecodeColors(RxList.Canvas, Mark, Shade);
@@ -1306,13 +1326,20 @@ begin
   if Pos('early:', DisplayedRxSlot) = 1 then DisplayedRxSlot := '';
 end;
 
-procedure TFt8Console.ClearReceived;
+{ The server still reports its last slot; LastFinalRxSlot keeps it from being
+  listed again. }
+procedure TFt8Console.ClearRows;
 begin
   RxList.Clear;
   RxSelections.Clear;
   DisplayedRxSlot := '';
-  LastFinalRxSlot := '';
   PreviewRows := 0;
+end;
+
+procedure TFt8Console.ClearReceived;
+begin
+  ClearRows;
+  LastFinalRxSlot := '';
 end;
 
 procedure TFt8Console.SelectClick(Sender: TObject);
@@ -1323,6 +1350,7 @@ begin
   if Key = '' then Exit;
   ClickedText := RxList.Items[RxList.ItemIndex];
   Delete(ClickedText, 1, Pos(' Hz  ', ClickedText) + 4);
+  TxText := '';
   if RxHistory then
     RunCommand('SELECT ' + Key)
   else
@@ -1334,6 +1362,9 @@ begin
     if SequenceCalls then Index := Key;
     RunCommand('SELECT ' + Index);
   end;
+  { Choosing a station is the decision to call it. Without a message to send
+    (row refused, or the contact is complete) enabling would start a CQ. }
+  if (TxText <> '') and not Armed then EnableTx;
 end;
 
 destructor TFt8Console.Destroy;

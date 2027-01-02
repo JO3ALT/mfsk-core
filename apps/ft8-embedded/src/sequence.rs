@@ -1010,6 +1010,8 @@ impl<'a> Sequencer<'a> {
     }
 
     /// `any_cq` also accepts CQs outside the party in party mode.
+    /// With `any_cq` the operator chose the row: a CQ outside the contest or the
+    /// end of a contact with another station will do.
     fn candidate<'r>(
         &self,
         row: &'r DecodedMessage,
@@ -1056,8 +1058,12 @@ impl<'a> Sequencer<'a> {
             } else {
                 return None;
             }
-        } else if self.options.treat_73_as_cq
-            && matches!(self.settings.exchange, Exchange::Standard)
+        } else if (any_cq
+            || self.options.treat_73_as_cq
+                && matches!(self.settings.exchange, Exchange::Standard))
+            // Not `OP JIRO 73`: a callsign has a digit. A hashed one is unknown.
+            && (head.starts_with('<') || head.bytes().any(|b| b.is_ascii_digit()))
+            && second.bytes().any(|b| b.is_ascii_digit())
             && matches!(words.next(), Some("73" | "RR73"))
             && words.next().is_none()
         {

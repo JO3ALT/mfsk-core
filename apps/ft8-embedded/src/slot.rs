@@ -18,6 +18,10 @@ pub enum Action {
     Transmit { slot: u64 },
 }
 
+/// Last moment to start in the middle of a slot. A signal without its first 5.5 s
+/// was still decoded at -14 dB; without 6 s, weak ones were often lost.
+const LATE_TX_MS: u64 = 5_500;
+
 pub struct SlotScheduler {
     parity: TxParity,
     monitor: bool,
@@ -26,6 +30,8 @@ pub struct SlotScheduler {
     last_received: Option<u64>,
     eligible_from: u64,
     tx_deferred: bool,
+    late_tx: Option<u64>,
+    last_transmitted: Option<u64>,
 }
 
 impl SlotScheduler {
@@ -38,6 +44,8 @@ impl SlotScheduler {
             last_received: None,
             eligible_from: 0,
             tx_deferred: false,
+            late_tx: None,
+            last_transmitted: None,
         }
     }
 
@@ -59,6 +67,7 @@ impl SlotScheduler {
             self.armed_parity = Some(self.next_tx_parity());
         }
         self.tx_deferred = false;
+        self.late_tx = None;
     }
 
     /// An enable request during a slot takes effect at the next boundary.
@@ -90,6 +99,7 @@ impl SlotScheduler {
     pub fn disarm(&mut self) {
         self.armed_parity = None;
         self.tx_deferred = false;
+        self.late_tx = None;
     }
 
     pub fn received(&mut self, slot: u64) {
@@ -98,6 +108,20 @@ impl SlotScheduler {
 
     pub fn reset_receive(&mut self) {
         self.last_received = None;
+    }
+
+    /// Transmit in the slot that is already running instead of waiting for the
+    /// next one. True if this is one of our slots, still early enough, and
+    /// nothing was sent in it; then a receive in progress has to be stopped.
+    pub fn transmit_now(&mut self, utc_ms: u64) -> bool {
+        let slot = utc_ms / SLOT_MS;
+        let possible = self.armed_parity == Some(slot % 2)
+            && utc_ms % SLOT_MS <= LATE_TX_MS
+            && self.last_transmitted != Some(slot);
+        if possible {
+            self.late_tx = Some(slot);
+        }
+        possible
     }
 
     /// A receive/decode occupied the beginning of a transmit slot. Leave
@@ -116,6 +140,13 @@ impl SlotScheduler {
     pub fn poll(&mut self, utc_ms: u64, have_tx_plan: bool) -> Option<Action> {
         let slot = utc_ms / SLOT_MS;
         let elapsed = utc_ms % SLOT_MS;
+        // Stopping the receive takes a moment after the request.
+        if self.late_tx.take() == Some(slot) && have_tx_plan && elapsed <= LATE_TX_MS + 300 {
+            self.last_started = Some(slot);
+            self.last_transmitted = Some(slot);
+            self.tx_deferred = false;
+            return Some(Action::Transmit { slot });
+        }
         if slot < self.eligible_from || self.last_started.is_some_and(|last| slot <= last) {
             return None;
         }
@@ -130,6 +161,7 @@ impl SlotScheduler {
             self.last_started = Some(slot);
         }
         if matches!(action, Some(Action::Transmit { .. })) {
+            self.last_transmitted = Some(slot);
             self.tx_deferred = false;
         }
         action
@@ -183,6 +215,32 @@ mod tests {
             s.poll(5 * SLOT_MS, true),
             Some(Action::Transmit { slot: 5 })
         );
+    }
+
+    #[test]
+    fn a_chosen_station_is_called_in_the_running_slot_once() {
+        let mut s = SlotScheduler::new(TxParity::Even);
+        s.set_monitoring(true, 1);
+        assert_eq!(
+            s.poll(2 * SLOT_MS, false),
+            Some(Action::Receive { slot: 2 })
+        );
+        let now = 2 * SLOT_MS + 4_000;
+        assert!(!s.transmit_now(now));
+        s.arm(now);
+        assert_eq!(s.poll(now, true), None);
+        assert!(s.transmit_now(now));
+        assert_eq!(s.poll(now + 120, true), Some(Action::Transmit { slot: 2 }));
+        assert!(!s.transmit_now(now + 500));
+        assert_eq!(s.poll(3 * SLOT_MS, true), Some(Action::Receive { slot: 3 }));
+        // The other station's slot, and too late in our own one.
+        assert!(!s.transmit_now(3 * SLOT_MS + 2_000));
+        s.set_tx_parity(TxParity::Odd);
+        assert!(!s.transmit_now(3 * SLOT_MS + 6_000));
+        // A request that is not carried out in time is dropped.
+        assert!(s.transmit_now(3 * SLOT_MS + 5_000));
+        assert_eq!(s.poll(3 * SLOT_MS + 9_000, true), None);
+        assert_eq!(s.poll(3 * SLOT_MS + 9_010, true), None);
     }
 
     #[test]

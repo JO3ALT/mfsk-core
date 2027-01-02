@@ -324,6 +324,12 @@ fn send_slot(
     let mut pcm = vec![0; SLOT_SAMPLES];
     encode(&plan.text, plan.frequency_hz - offset as f32, &mut pcm)
         .map_err(|e| invalid(format!("{e:?}")))?;
+    // The operator can ask for a slot that is already running.
+    let limit = if devices::utc_ms()? > slot * SLOT_MS + devices::TX_LATE_LIMIT_MS {
+        devices::TX_MID_SLOT_LIMIT_MS
+    } else {
+        devices::TX_LATE_LIMIT_MS
+    };
     // Drop the trailing silence so PTT can release before the next RX slot.
     rig.transmit(
         device,
@@ -331,7 +337,7 @@ fn send_slot(
         level,
         &pcm[..devices::TX_SAMPLES],
         offset,
-        Some((slot * SLOT_MS, armed)),
+        Some((slot * SLOT_MS, limit, armed)),
     )
 }
 
@@ -345,6 +351,10 @@ struct Server<'a> {
     rx_history: VecDeque<(u64, Option<u64>, SlotResult)>,
     timed_caller: Option<(u64, DecodedMessage)>,
     rx_generation: u64,
+    /// Ends the receive in progress, to transmit in the same slot.
+    rx_abort: Arc<AtomicBool>,
+    /// Slot during which the operator last chose a station.
+    chosen_slot: Option<u64>,
     early_rx: Option<(u64, SlotResult)>,
     /// Where the contact that ended in this slot was heard: its last message is
     /// still to be shown.
@@ -687,7 +697,23 @@ impl Server<'_> {
             self.set_tx_parity(1 - slot % 2);
         }
         self.plan_revision = self.plan_revision.wrapping_add(1);
+        self.chosen_slot = devices::utc_ms().ok().map(|now| now / SLOT_MS);
+        self.call_chosen_now()?;
         self.rows(out)
+    }
+
+    /// Call a station chosen during one of our own slots without waiting for the
+    /// next. The console sends ARM_TX after SELECT, so both end up here.
+    fn call_chosen_now(&mut self) -> io::Result<()> {
+        let now = devices::utc_ms()?;
+        if self.chosen_slot == Some(now / SLOT_MS)
+            && !self.transmitting()
+            && self.sequence.next_tx().is_some()
+            && self.scheduler.transmit_now(now)
+        {
+            self.rx_abort.store(true, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Rows of the early decode can be chosen before the slot is finished.
@@ -1175,6 +1201,7 @@ impl Server<'_> {
                         self.halt.allow_tx();
                         self.scheduler.arm(devices::utc_ms()?);
                     }
+                    self.call_chosen_now()?;
                     self.continue_cq();
                 } else {
                     // Let a slot in progress finish; only STOP cuts it off.
@@ -1816,6 +1843,8 @@ fn main() -> io::Result<()> {
         rx_history: VecDeque::new(),
         timed_caller: None,
         rx_generation: 0,
+        rx_abort: Arc::default(),
+        chosen_slot: None,
         early_rx: None,
         last_peer: None,
         name_row: None,

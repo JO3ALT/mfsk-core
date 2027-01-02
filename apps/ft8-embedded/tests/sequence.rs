@@ -234,6 +234,29 @@ fn caller_after_the_last_cq_is_answered_until_stopped_or_expired() {
 }
 
 #[test]
+fn clicking_the_end_of_another_contact_calls_its_sender() {
+    for exchange in [Exchange::Standard, Exchange::NewYearParty { name: "TARO" }] {
+        let mut qso = Sequencer::new(settings(exchange)).unwrap();
+        for text in ["JA3XYZ BG2ABC RR73", "<JA3XYZ/1> BG2ABC 73"] {
+            // Only the operator starts a call this way.
+            rx(&mut qso, text);
+            assert!(qso.next_tx().is_none());
+            assert!(qso.select_manually(&row(text, 5.0, 2188.0)));
+            assert_eq!(qso.next_tx().unwrap().text, "BG2ABC JA1ABC +05");
+            qso.stop();
+        }
+        for text in [
+            "JA3XYZ BG2ABC -10",
+            "OP JIRO 73",
+            "XYZ/JIRO 73",
+            "JA3XYZ <...> RR73",
+        ] {
+            assert!(!qso.select_manually(&row(text, 5.0, 2188.0)), "{text}");
+        }
+    }
+}
+
+#[test]
 fn clicked_row_continues_the_contact_as_if_just_received() {
     let pick = |qso: &mut Sequencer<'_>, text: &str| qso.select_manually(&row(text, 5.0, 2188.0));
 
