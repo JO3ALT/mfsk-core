@@ -5,6 +5,7 @@
 *.adi
 qso.csv*
 exchange-*.log
+unsaved-*
 /lazarus/lib/
 /lazarus/backup/
 /lazarus/ft8console.ini

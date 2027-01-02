@@ -293,6 +293,9 @@ fn load_level(config: &str) -> Option<u8> {
     text.trim().parse().ok().filter(|level| *level <= 100)
 }
 
+/// Starts the message shown while contacts wait to be written.
+const LOG_BLOCKED: &str = "LOG BLOCKED, close the program using it";
+
 const TX_AUDIO_CENTER_HZ: f32 = 1500.0;
 
 fn pcm_row(out: &mut impl Write, tag: &str, pcm: &[i16]) -> io::Result<()> {
@@ -406,7 +409,8 @@ impl Server<'_> {
             rig.restore_rx()?;
         }
         self.early_rx = None;
-        self.log_contact()
+        self.log_contact()?;
+        self.log.flush()
     }
 
     fn schedule_restart(&mut self) {
@@ -852,7 +856,19 @@ impl Server<'_> {
         {
             self.write_contact(&contact)?;
         }
-        self.log.flush()
+        // Another program, such as a spreadsheet, may have the log open. The
+        // entries wait, and the station goes on.
+        match self.log.flush() {
+            Ok(()) if self.automatic_error.starts_with(LOG_BLOCKED) => {
+                self.automatic_error.clear();
+            }
+            Ok(()) => {}
+            Err(error) => {
+                let error = error.to_string().replace(['\r', '\n', '\t'], " ");
+                self.automatic_error = format!("{LOG_BLOCKED}: {error}");
+            }
+        }
+        Ok(())
     }
 
     fn write_contact(&mut self, contact: &Contact) -> io::Result<()> {

@@ -2,7 +2,7 @@
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const HEADER: &str = "utc_unix_seconds,call,sent_report,received_report,frequency_hz,band,mode,\
                       grid,start_utc_unix_seconds,remarks";
@@ -26,10 +26,8 @@ pub struct Entry<'a> {
 }
 
 pub struct Logbook {
-    csv: File,
-    adif: File,
-    csv_pending: VecDeque<String>,
-    adif_pending: VecDeque<String>,
+    csv: LogFile,
+    adif: LogFile,
 }
 
 fn csv(value: &str) -> String {
@@ -190,48 +188,115 @@ fn upgrade(path: &Path) -> io::Result<()> {
     fs::rename(temp, path)
 }
 
-fn append(file: &mut File, pending: &mut VecDeque<String>) -> io::Result<()> {
-    while let Some(line) = pending.front() {
-        let length = file.metadata()?.len();
-        if let Err(error) = file.write_all(line.as_bytes()) {
-            file.set_len(length)?;
-            return Err(error);
+/// Open for appending. On Windows nobody else may have the file open, not even for
+/// reading: what an editor holds would overwrite the new entry later. The console
+/// and file synchronization look at it for a moment only, so try a few times.
+fn open_alone(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const SHARING_VIOLATION: i32 = 32;
+        options.share_mode(0);
+        for _ in 0..5 {
+            match options.open(path) {
+                Err(error) if error.raw_os_error() == Some(SHARING_VIOLATION) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result,
+            }
         }
-        pending.pop_front();
     }
-    file.flush()
+    options.open(path)
+}
+
+/// A log that is open only while an entry is written, so that other programs can
+/// use it and nothing is left half done if this one ends.
+struct LogFile {
+    path: PathBuf,
+    header: String,
+    pending: VecDeque<String>,
+}
+
+impl LogFile {
+    fn new(path: PathBuf, header: String) -> io::Result<Self> {
+        let mut log = Self {
+            path,
+            header,
+            pending: VecDeque::new(),
+        };
+        // Report an unusable path now, not after the first contact.
+        log.write("")?;
+        Ok(log)
+    }
+
+    /// Append, store on the disk and close. A failed write leaves no trace.
+    fn write(&mut self, text: &str) -> io::Result<()> {
+        let mut file = open_alone(&self.path)?;
+        let length = file.metadata()?.len();
+        let header = if length == 0 { &*self.header } else { "" };
+        if header.is_empty() && text.is_empty() {
+            return Ok(());
+        }
+        let result = file
+            .write_all(format!("{header}{text}").as_bytes())
+            .and_then(|()| file.sync_data());
+        if result.is_err() {
+            file.set_len(length)?;
+        }
+        result
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let text: String = self.pending.iter().map(String::as_str).collect();
+        self.write(&text)?;
+        self.pending.clear();
+        Ok(())
+    }
 }
 
 impl Logbook {
     pub fn open(path: &Path) -> io::Result<Self> {
         upgrade(path)?;
-        let open = |path: &Path, header: String| {
-            let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-            if file.metadata()?.len() == 0 {
-                file.write_all(header.as_bytes())?;
-            }
-            Ok::<_, io::Error>(file)
-        };
         Ok(Self {
-            csv: open(path, format!("{HEADER}\n"))?,
-            adif: open(
-                &path.with_extension("adi"),
+            csv: LogFile::new(path.into(), format!("{HEADER}\n"))?,
+            adif: LogFile::new(
+                path.with_extension("adi"),
                 "FT8 log\n<ADIF_VER:5>3.1.4 <PROGRAMID:12>ft8-embedded <EOH>\n".into(),
             )?,
-            csv_pending: VecDeque::new(),
-            adif_pending: VecDeque::new(),
         })
     }
 
     pub fn add(&mut self, entry: &Entry<'_>) {
-        self.csv_pending.push_back(csv_record(entry));
-        self.adif_pending.push_back(adif_record(entry));
+        self.csv.pending.push_back(csv_record(entry));
+        self.adif.pending.push_back(adif_record(entry));
     }
 
     /// Write queued entries. A failed write stays queued for the next call.
     pub fn flush(&mut self) -> io::Result<()> {
-        let csv = append(&mut self.csv, &mut self.csv_pending);
-        append(&mut self.adif, &mut self.adif_pending).and(csv)
+        let csv = self.csv.flush();
+        self.adif.flush().and(csv)
+    }
+}
+
+impl Drop for Logbook {
+    /// The program ends while another one still blocks the log: keep the entries
+    /// in a file of their own beside it.
+    fn drop(&mut self) {
+        for log in [&mut self.csv, &mut self.adif] {
+            if log.flush().is_err() {
+                let name = log.path.file_name().unwrap_or_default().to_string_lossy();
+                log.path
+                    .set_file_name(format!("unsaved-{}-{name}", std::process::id()));
+                if let Err(error) = log.flush() {
+                    eprintln!("contacts lost: {error}: {:?}", log.pending);
+                }
+            }
+        }
     }
 }
 
@@ -316,6 +381,48 @@ mod tests {
             fs::read_to_string(dir.join("qso.csv.bak1")).unwrap(),
             second
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_log_catches_up_or_is_saved_beside() {
+        let dir = std::env::temp_dir().join(format!("ft8-blocked-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("qso.csv");
+        let entry = Entry {
+            call: "JA3XYZ",
+            sent_report: -5,
+            received_report: 2,
+            remarks: "",
+            frequency_hz: None,
+            grid: None,
+            start: 1,
+            end: 2,
+            own_call: "JA1ABC",
+            own_grid: "PM95",
+        };
+        let count = |path: &Path| fs::read_to_string(path).unwrap().matches("JA3XYZ").count();
+        let mut log = Logbook::open(&path).unwrap();
+        // A folder in its place blocks the log on every system.
+        for saved in [1, 3] {
+            log.add(&entry);
+            log.flush().unwrap();
+            assert_eq!(count(&path), saved);
+            let aside = dir.join("aside.csv");
+            fs::rename(&path, &aside).unwrap();
+            fs::create_dir(&path).unwrap();
+            log.add(&entry);
+            log.flush().unwrap_err();
+            log.flush().unwrap_err();
+            if saved == 1 {
+                fs::remove_dir(&path).unwrap();
+                fs::rename(&aside, &path).unwrap();
+            }
+        }
+        drop(log);
+        let unsaved = dir.join(format!("unsaved-{}-qso.csv", std::process::id()));
+        assert_eq!(count(&unsaved), 1);
+        assert_eq!(count(&dir.join("qso.adi")), 4);
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -167,7 +167,7 @@ fn nyp_waits_for_the_peer_name_after_the_last_own_name() {
             rx(&mut qso, "CQ JA9ZZZ PM86");
             for _ in 0..2 {
                 assert!(qso.take_contact().is_none());
-                send(&mut qso, "XYZ UR NM?");
+                send(&mut qso, "XYZ UR NAME?");
                 rx(&mut qso, "CQ JA9ZZZ PM86");
             }
             // The reports were confirmed, so the contact is kept without a name.
@@ -471,7 +471,7 @@ fn nyp_repeats_what_the_peer_missed() {
     send(&mut qso, "OP TARO 73");
     // Not for ever: the peer may never hear us.
     rx(&mut qso, "JA1ABC JA3XYZ RRR");
-    assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NM?");
+    assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NAME?");
     rx(&mut qso, "OP JIRO 73");
     assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
     assert!(qso.idle() && qso.take_contact().is_none());
@@ -576,7 +576,7 @@ fn party_asks_for_a_missing_name_without_an_empty_slot() {
         rx(&mut qso, other);
         // The final decode of the slot arrives while the request is on the air.
         rx(&mut qso, other);
-        send(&mut qso, "XYZ UR NM?");
+        send(&mut qso, "XYZ UR NAME?");
         assert!(qso.take_contact().is_none());
     }
     rx(&mut qso, other);
@@ -589,7 +589,7 @@ fn party_asks_for_a_missing_name_without_an_empty_slot() {
         let mut qso = without_peer_name();
         rx(&mut qso, other);
         if sent {
-            send(&mut qso, "XYZ UR NM?");
+            send(&mut qso, "XYZ UR NAME?");
         }
         rx(&mut qso, "XYZ/JIRO 73");
         assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
@@ -604,10 +604,23 @@ fn party_does_not_ask_a_peer_that_left() {
     rx(&mut qso, "JA7LMN/P JA3XYZ PM74");
     assert_eq!(qso.take_contact().unwrap().name, None);
     send(&mut qso, "CQ NYP JA1ABC PM95");
+    // A long suffix leaves no room in the 13 characters.
+    let mut qso = Sequencer::new(settings(Exchange::NewYearParty { name: "TARO" })).unwrap();
+    assert!(qso.select(&row("CQ 8J1HAMFE", -12.0, 1470.0)));
+    send(&mut qso, "<8J1HAMFE> JA1ABC -12");
+    rx(&mut qso, "JA1ABC <8J1HAMFE> R-08");
+    send(&mut qso, "<8J1HAMFE> JA1ABC RRR");
+    send(&mut qso, "<8J1HAMFE> JA1ABC RRR");
+    send(&mut qso, "<8J1HAMFE> JA1ABC RRR");
+    for _ in 0..3 {
+        send(&mut qso, "OP TARO 73");
+    }
+    rx(&mut qso, "JA9ZZZ JA8AAA 73");
+    send(&mut qso, "UR NAME?");
     // A peer calling CQ is still there to be asked.
     let mut qso = without_peer_name();
     rx(&mut qso, "CQ NYP JA3XYZ PM74");
-    send(&mut qso, "XYZ UR NM?");
+    send(&mut qso, "XYZ UR NAME?");
 }
 
 #[test]
@@ -624,7 +637,7 @@ fn party_answers_requests_meant_for_us() {
             let mut qso = without_peer_name();
             if waiting {
                 rx(&mut qso, "JA9ZZZ JA8AAA 73");
-                assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NM?");
+                assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NAME?");
             }
             rx(&mut qso, text);
             send(&mut qso, "OP TARO 73");
@@ -636,7 +649,7 @@ fn party_answers_requests_meant_for_us() {
     // JA6RST asking JA1OPQ on our peer's frequency.
     let mut qso = without_peer_name();
     rx(&mut qso, "OPQ UR NAME ?");
-    assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NM?");
+    assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NAME?");
     assert!(qso.take_contact().is_none());
 }
 

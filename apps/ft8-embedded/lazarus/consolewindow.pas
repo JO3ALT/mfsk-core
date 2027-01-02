@@ -64,6 +64,9 @@ type
     OwnCall, PeerCall: string;
     { The line chosen in the received list, while that contact goes on. }
     ClickedText: string;
+    Worked: TObject;
+    WorkedBand: string;
+    WorkedChecked: QWord;
     { The line of this slot that the server took for the name sent to us. }
     NameText: string;
     StepTexts: TStringList;
@@ -93,6 +96,7 @@ type
     PendingPcm: TStringList;
     TxHz: Double;
     procedure UpdateTxRf;
+    procedure CheckWorked(Sender: TObject; var Done: Boolean);
     procedure SaveState;
     procedure RestoreState;
     procedure AppendSequence(const Direction, SNR, Frequency, MessageText: string);
@@ -122,7 +126,7 @@ var
   DemoMode: Boolean = False;
 
 implementation
-uses LazFileUtils, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
+uses LazFileUtils, WorkedLog, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
   {$IFDEF UNIX}, BaseUnix{$ELSE}, WinSock2{$ENDIF};
 
 const
@@ -188,6 +192,12 @@ begin
   Waterfall.OnMouseDown := @WaterfallMouseDown;
   Waterfall.PopupParent := Self;
   PendingPcm := TStringList.Create;
+  if not DemoMode and (ServerConfig <> '') then
+  begin
+    Worked := TWorkedLog.Create(ExpandFileName(CreateAbsolutePath(ServerConfig,
+      ExtractFilePath(ParamStr(0)))));
+    Application.AddOnIdleHandler(@CheckWorked, False);
+  end;
   StepTexts := TStringList.Create;
   TxHz := 1500;
   Waterfall.SetMarker(TxHz);
@@ -1022,6 +1032,21 @@ begin
   ACanvas.FillRect(Bar);
 end;
 
+{ Look at the contact log while nothing else waits to be done. }
+procedure TFt8Console.CheckWorked(Sender: TObject; var Done: Boolean);
+var Band: string;
+begin
+  if (Worked = nil) or (GetTickCount64 - WorkedChecked < 1000) then Exit;
+  WorkedChecked := GetTickCount64;
+  { 40 m is 40m in the log. }
+  Band := Copy(BandBox.Text, 1, Pos(' ', BandBox.Text) - 1) + 'm';
+  if TWorkedLog(Worked).Refresh or (Band <> WorkedBand) then
+  begin
+    WorkedBand := Band;
+    RxList.Invalidate;
+  end;
+end;
+
 procedure TFt8Console.DrawRxItem(Control: TWinControl; Index: Integer;
   ARect: TRect; State: TOwnerDrawState);
 var
@@ -1051,6 +1076,12 @@ begin
       Font.Color := clWindowText;
     end;
     SetDecodeColors(RxList.Canvas, Mark);
+    { The other colours come first: green only where there is none of them. }
+    if (Mark = dmNone) and (BodyStart > 0) and (Worked <> nil) and not (odSelected in State) then
+      case TWorkedLog(Worked).Mark(SenderCall(Copy(Item, BodyStart, MaxInt)), WorkedBand) of
+        wmNewOnBand: Brush.Color := RGBToColor(110, 205, 125);
+        wmOtherBand: Brush.Color := RGBToColor(205, 240, 208);
+      end;
     FillRect(ARect);
     Style := TextStyle;
     Style.Alignment := taLeftJustify;
@@ -1150,6 +1181,8 @@ end;
 
 destructor TFt8Console.Destroy;
 begin
+  Application.RemoveAllHandlersOfObject(Self);
+  FreeAndNil(Worked);
   LiveTimer.Enabled := False;
   PendingPcm.Free;
   RxSelections.Free;

@@ -1120,9 +1120,9 @@ impl<'a> Sequencer<'a> {
 
     fn name_request(&self) -> Option<String> {
         let suffix = suffix(self.peer.as_deref()?)?;
-        Some(format!("{suffix} UR NM?"))
+        Some(format!("{suffix} UR NAME?"))
             .filter(|text| same_text(text))
-            .or_else(|| Some("UR NM?".into()))
+            .or_else(|| Some("UR NAME?".into()))
     }
 
     fn text_for(&self, stage: Stage) -> Option<String> {

@@ -267,7 +267,7 @@ GUI は `STATUS` の応答に `LIVE_PCM<TAB>1` があるかどうかで、2つ�
 | `server-tx.level` など | サーバー | Output の値（0〜100）。設定ファイルと同じ場所・名前で拡張子が `.level` |
 | `ft8console.ini` | 利用者 | GUI の接続先と起動設定 |
 | `ft8console.state` | GUI | 最後に使った送信音声周波数と送信スロット。再起動後に `SET_TX_HZ` と `SET_TX_PARITY` で戻す |
-| `qso.csv` | サーバー | 交信ログ。BOM なし UTF-8 |
+| `qso.csv` | サーバー | 交信ログ。BOM なし UTF-8。GUI も読み、交信済みの局を見分ける（同じパソコンの場合） |
 | `qso.adi` | サーバー | LoTW などに使う ADIF。備考は入れない |
 | `exchange-YYYYMMDD.log` | サーバー | やり取りの記録。日付と時刻は UTC |
 
