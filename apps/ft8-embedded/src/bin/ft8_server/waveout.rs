@@ -101,7 +101,9 @@ pub fn outputs() -> Vec<(u32, String)> {
                 .iter()
                 .position(|&x| x == 0)
                 .unwrap_or(caps.name.len());
-            Some((id, String::from_utf16_lossy(&caps.name[..end])))
+            // Settings are stored without spaces at the end.
+            let name = String::from_utf16_lossy(&caps.name[..end]);
+            Some((id, name.trim_end().into()))
         })
         .collect()
 }

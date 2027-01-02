@@ -7,22 +7,31 @@ mod automatic;
 mod decimate;
 #[path = "ft8_server/devices.rs"]
 mod devices;
+#[path = "ft8_server/devlist.rs"]
+mod devlist;
 #[path = "ft8_server/exchange_log.rs"]
 mod exchange_log;
+#[path = "ft8_server/hamlib.rs"]
+mod hamlib;
 #[path = "ft8_server/logbook.rs"]
 mod logbook;
+#[path = "ft8_server/names.rs"]
+mod names;
 #[cfg(windows)]
 #[path = "ft8_server/wavein.rs"]
 mod wavein;
 #[cfg(windows)]
 #[path = "ft8_server/waveout.rs"]
 mod waveout;
-use ft8_embedded::sequence::{AutoSeq, Exchange, QsoOptions, Sequencer, Settings, Transmission};
+use ft8_embedded::sequence::{
+    AutoSeq, Contact, Exchange, QsoOptions, Sequencer, Settings, Transmission,
+};
 use ft8_embedded::slot::{SLOT_MS, SlotScheduler, TxParity};
 use ft8_embedded::{
     DecodedMessage, Ft8Decoder, HeardCalls, SLOT_SAMPLES, SlotResult, TuneTone, encode,
 };
 use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -98,7 +107,51 @@ const SETUP_KEYS: &[&str] = &[
     "final_repeats",
     "ant",
     "rig",
+    "rig_model",
+    "rig_port",
+    "rig_speed",
+    "audio_in",
+    "audio_out",
+    "tune_audio_out",
 ];
+
+/// The radio of the configuration. Its port is opened by the first command, so
+/// that settings can be checked while another server uses it.
+fn open_rig<'a>(get: &impl Fn(&str) -> Option<&'a str>) -> io::Result<Option<devices::Rig>> {
+    /// Opening the port and an unanswered command with its repeats fit in here.
+    const WAIT: Duration = Duration::from_secs(4);
+    let value = |key| get(key).filter(|value| !value.is_empty());
+    if value("rigctld").is_some() {
+        return Err(invalid(
+            "rigctld= is no longer used: remove it and set rig_model and rig_port",
+        ));
+    }
+    let Some(model) = value("rig_model") else {
+        return Ok(None);
+    };
+    let model = model
+        .parse()
+        .map_err(|_| invalid("rig_model must be a Hamlib model number"))?;
+    let conf = [("rig_pathname", "rig_port"), ("serial_speed", "rig_speed")]
+        .into_iter()
+        .filter_map(|(name, key)| Some((name, value(key)?)))
+        .map(Ok)
+        .chain(value("rig_conf").into_iter().flat_map(|conf| {
+            conf.split(',').map(|item| {
+                item.trim()
+                    .split_once('=')
+                    .ok_or_else(|| invalid("rig_conf must be name=value,name=value"))
+            })
+        }))
+        .map(|item| {
+            let (name, value) = item?;
+            Ok((CString::new(name)?, CString::new(value)?))
+        })
+        .collect::<io::Result<_>>()?;
+    let settings = hamlib::Settings { model, conf };
+    let link = hamlib::connect(value("hamlib"), settings, WAIT)?;
+    Ok(Some(devices::Rig::new(link)))
+}
 
 /// Log remarks that can change without restarting the server.
 const NOTE_KEYS: &[&str] = &["ant", "rig"];
@@ -288,6 +341,13 @@ struct Server<'a> {
     timed_caller: Option<(u64, DecodedMessage)>,
     rx_generation: u64,
     early_rx: Option<(u64, SlotResult)>,
+    /// Where the contact that ended in this slot was heard: its last message is
+    /// still to be shown.
+    last_peer: Option<(Option<u64>, f32)>,
+    /// The message of this slot that was taken for the peer's name.
+    name_row: Option<(Option<u64>, String)>,
+    /// A contact without a name, held until the final decode of its last slot.
+    unnamed: Option<Contact>,
     early_revision: u64,
     #[cfg(windows)]
     live_pcm: VecDeque<(u64, u64, Vec<u8>)>,
@@ -345,6 +405,7 @@ impl Server<'_> {
         if let Some(rig) = &self.rig {
             rig.restore_rx()?;
         }
+        self.early_rx = None;
         self.log_contact()
     }
 
@@ -369,7 +430,7 @@ impl Server<'_> {
     fn rig(&self) -> io::Result<&devices::Rig> {
         self.rig
             .as_deref()
-            .ok_or_else(|| invalid("rigctld is not configured"))
+            .ok_or_else(|| invalid("no radio: set rig_model"))
     }
 
     /// Stop transmission now, including a slot that is already on the air.
@@ -447,7 +508,29 @@ impl Server<'_> {
             self.offer_timed_caller(slot, rows);
         }
         let new_peer = self.sequence.progress().peer_call.is_none();
+        let peer_hz = self.sequence.peer_frequency_hz();
+        if self
+            .name_row
+            .as_ref()
+            .is_some_and(|(last, _)| *last != slot)
+        {
+            self.name_row = None;
+        }
+        if let Some(row) = rows
+            .messages
+            .iter()
+            .find(|row| self.sequence.is_peer_name(row))
+        {
+            self.name_row = Some((slot, row.text.clone()));
+        }
         self.sequence.receive(rows);
+        if self.sequence.peer_frequency_hz().is_some() {
+            self.last_peer = None;
+        } else if let Some(hz) = peer_hz {
+            self.last_peer = Some((slot, hz));
+        } else if self.last_peer.is_some_and(|(last, _)| last != slot) {
+            self.last_peer = None;
+        }
         if new_peer
             && self.sequence.progress().answering_cq
             && let Some(slot) = slot
@@ -502,7 +585,9 @@ impl Server<'_> {
     fn trace_command(&mut self, request: &str, result: &io::Result<()>) {
         let command = request.split(' ').next().unwrap_or("");
         let shown = match command {
-            "STATUS" | "LIVE" | "LIVE_SLOTS" | "GET_SETUP" | "TX" if result.is_ok() => "",
+            "STATUS" | "LIVE" | "LIVE_SLOTS" | "GET_SETUP" | "DEVICES" | "TX" if result.is_ok() => {
+                ""
+            }
             "SETUP" | "SET_NOTES" | "RX" => command,
             _ => request,
         };
@@ -695,6 +780,9 @@ impl Server<'_> {
             progress.peer_call.unwrap_or("-"),
             u8::from(progress.answering_cq)
         )?;
+        for (stage, text) in self.sequence.step_texts() {
+            writeln!(out, "SEQ_STEP\t{stage}\t{text}")?;
+        }
         writeln!(out, "TX_TEST\t{}", u8::from(self.tx_test))?;
         writeln!(out, "TUNE_RF\t{}", u8::from(self.tune_audio_out.is_some()))?;
         writeln!(out, "RX_HISTORY\t1")?;
@@ -750,14 +838,44 @@ impl Server<'_> {
 
     fn log_contact(&mut self) -> io::Result<()> {
         if let Some(contact) = self.sequence.take_contact() {
-            if self.tx_test {
-                return Ok(());
+            // The final decode of this slot may still contain the name.
+            if contact.name.is_none() && self.own_name.is_some() && self.early_rx.is_some() {
+                if let Some(previous) = self.unnamed.replace(contact) {
+                    self.write_contact(&previous)?;
+                }
+            } else {
+                self.write_contact(&contact)?;
             }
+        }
+        if self.early_rx.is_none()
+            && let Some(contact) = self.unnamed.take()
+        {
+            self.write_contact(&contact)?;
+        }
+        self.log.flush()
+    }
+
+    fn write_contact(&mut self, contact: &Contact) -> io::Result<()> {
+        if !self.tx_test {
             // NP contest numbers, sent and received: report and name without a space.
             let mut notes = Vec::new();
             if let Some(own) = self.own_name {
                 // To be completed by hand if the peer's name was not received.
-                let peer = contact.name.as_deref().unwrap_or("?");
+                let found = contact.name.is_none().then(|| {
+                    let history = self.rx_history.iter().map(|(_, slot, rows)| (*slot, rows));
+                    let latest = self.latest.iter().map(|rows| (self.latest_rx_slot, rows));
+                    let rows: Vec<_> = history
+                        .chain(latest)
+                        .filter_map(|(slot, rows)| Some((slot?, rows)))
+                        .flat_map(|(slot, rows)| rows.messages.iter().map(move |row| (slot, row)))
+                        .collect();
+                    names::from_history(&rows, &contact.call, self.sequence.progress().own_call)
+                });
+                if let Some(Some(name)) = found {
+                    let line = format!("{} {name} from an earlier message", contact.call);
+                    self.exchange_log.write("NAME", [line.as_str()]);
+                }
+                let peer = contact.name.as_deref().or(found.flatten()).unwrap_or("?");
                 notes.push(format!(
                     "{:+03}{own} {:+03}{peer}",
                     contact.sent_report, contact.received_report
@@ -811,7 +929,7 @@ impl Server<'_> {
                 own_grid: self.grid,
             });
         }
-        self.log.flush()
+        Ok(())
     }
 
     /// Remember when the current QSO began, before the sequencer moves on.
@@ -904,8 +1022,12 @@ impl Server<'_> {
     fn plan(&self, out: &mut impl Write) -> io::Result<()> {
         writeln!(out, "AUTOSEQ\t{}", self.auto_seq)?;
         writeln!(out, "TX_HZ\t{:.2}", self.sequence.tx_frequency_hz())?;
-        if let Some(hz) = self.sequence.peer_frequency_hz() {
+        let last_peer = self.last_peer.map(|(_, hz)| hz);
+        if let Some(hz) = self.sequence.peer_frequency_hz().or(last_peer) {
             writeln!(out, "WATCH_HZ\t{hz:.2}")?;
+        }
+        if let Some((_, text)) = &self.name_row {
+            writeln!(out, "PEER_NAME\t{text}")?;
         }
         if let Some(plan) = self.sequence.next_tx() {
             writeln!(out, "TX\t{:.2}\t{}", plan.frequency_hz, plan.text)?;
@@ -928,6 +1050,17 @@ impl Server<'_> {
                         writeln!(out, "CFG\t{key}={value}")?;
                     }
                 }
+            }
+            "DEVICES" => {
+                let list = server_command(Path::new("--list-devices"))?
+                    .arg(self.config_path)
+                    .output()?;
+                if !list.status.success() {
+                    let error = String::from_utf8_lossy(&list.stderr).trim().to_string();
+                    return Err(invalid(format!("device list: {error}")));
+                }
+                writeln!(out, "OK DEVICES")?;
+                out.write_all(&list.stdout)?;
             }
             "SETUP" => {
                 let changes = setup_from_hex(arg)?;
@@ -1460,6 +1593,14 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    if path == "--list-devices" {
+        let path = std::env::args()
+            .nth(2)
+            .ok_or_else(|| invalid("--list-devices CONFIG"))?;
+        let values = config(&path)?;
+        devlist::print(&|key: &str| values.get(key).map(String::as_str));
+        return Ok(());
+    }
     let check_only = std::env::args().nth(2).as_deref() == Some("--check-config");
     let values = config(&path)?;
     let get = |key: &str| values.get(key).map(String::as_str);
@@ -1546,11 +1687,7 @@ fn main() -> io::Result<()> {
     };
     let mut sequence = Sequencer::with_options(settings, options)
         .map_err(|e| invalid(format!("station or sequencing settings {e:?}")))?;
-    let rig = get("rigctld")
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse().map(|addr| Arc::new(devices::Rig::new(addr))))
-        .transpose()
-        .map_err(io::Error::other)?;
+    let rig = open_rig(&get)?.map(Arc::new);
     let ptt_mode = match get("ptt_mode").unwrap_or("1") {
         "1" => 1,
         "3" => 3,
@@ -1570,22 +1707,34 @@ fn main() -> io::Result<()> {
     if bind.to_socket_addrs()?.next().is_none() {
         return Err(invalid("bind address did not resolve"));
     }
+    // Another device can be chosen in Setup, so a missing one is no reason not to
+    // start. Each transmission opens it before keying the radio.
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut startup_error = String::new();
+    #[cfg(windows)]
+    let mut need_output = |device: &str| match waveout::Playback::open(device) {
+        Err(error) if !check_only => {
+            startup_error = format!("audio output: {error}");
+            Ok(())
+        }
+        result => result.map(drop),
+    };
     #[cfg(windows)]
     if let Some(device) = get("audio_out").filter(|value| !value.is_empty()) {
         if rig.is_none() || ptt_mode != 3 {
             return Err(invalid(
-                "Windows audio_out requires rigctld and ptt_mode=3 (USB-D data PTT)",
+                "Windows audio_out requires rig_model and ptt_mode=3 (USB-D data PTT)",
             ));
         }
-        drop(waveout::Playback::open(device)?);
+        need_output(device)?;
     }
     let tune_audio_out = get("tune_audio_out").filter(|value| !value.is_empty());
     if let Some(device) = tune_audio_out {
         if rig.is_none() || !cfg!(windows) {
-            return Err(invalid("tune_audio_out requires Windows and rigctld"));
+            return Err(invalid("tune_audio_out requires Windows and rig_model"));
         }
         #[cfg(windows)]
-        drop(waveout::Playback::open(device)?);
+        need_output(device)?;
         #[cfg(not(windows))]
         let _ = device;
     }
@@ -1622,6 +1771,9 @@ fn main() -> io::Result<()> {
         timed_caller: None,
         rx_generation: 0,
         early_rx: None,
+        last_peer: None,
+        name_row: None,
+        unnamed: None,
         early_revision: 0,
         #[cfg(windows)]
         live_pcm: VecDeque::new(),
@@ -1672,7 +1824,7 @@ fn main() -> io::Result<()> {
         plan_revision: 0,
         latest_pcm: None,
         latest_tx: None,
-        automatic_error: String::new(),
+        automatic_error: startup_error,
     });
     #[cfg(windows)]
     devices::unkey_on_exit()?;

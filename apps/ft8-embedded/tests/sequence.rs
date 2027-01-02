@@ -39,7 +39,7 @@ fn send(qso: &mut Sequencer<'_>, text: &str) {
 fn nyp_completes_only_after_both_names() {
     let mut qso = Sequencer::new(settings(Exchange::NewYearParty { name: "TARO" })).unwrap();
     qso.start_cq();
-    send(&mut qso, "CQ NP JA1ABC PM95");
+    send(&mut qso, "CQ NYP JA1ABC PM95");
     rx(&mut qso, "JA1ABC JA3XYZ PM74");
     send(&mut qso, "JA3XYZ JA1ABC -12");
     rx(&mut qso, "JA1ABC JA3XYZ R-08");
@@ -160,16 +160,16 @@ fn nyp_waits_for_the_peer_name_after_the_last_own_name() {
         send(&mut qso, "JA3XYZ JA1ABC RRR");
         send(&mut qso, "OP TARO 73");
         assert!(qso.next_tx().is_none() && !qso.idle());
-        rx(&mut qso, "CQ JA9ZZZ PM86");
         if heard {
             rx(&mut qso, "OP JIRO 73");
             assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
         } else {
-            for _ in 0..2 {
-                rx(&mut qso, "CQ JA9ZZZ PM86");
-                assert!(qso.take_contact().is_none());
-            }
             rx(&mut qso, "CQ JA9ZZZ PM86");
+            for _ in 0..2 {
+                assert!(qso.take_contact().is_none());
+                send(&mut qso, "XYZ UR NM?");
+                rx(&mut qso, "CQ JA9ZZZ PM86");
+            }
             // The reports were confirmed, so the contact is kept without a name.
             let contact = qso.take_contact().unwrap();
             assert_eq!((contact.received_report, contact.name), (-8, None));
@@ -297,7 +297,7 @@ fn nyp_cq_search_and_retry_limit() {
     let mut qso = Sequencer::new(s).unwrap();
     qso.start_cq();
     rx(&mut qso, "CQ JA3XYZ PM74");
-    assert_eq!(qso.next_tx().unwrap().text, "CQ NP JA1ABC PM95");
+    assert_eq!(qso.next_tx().unwrap().text, "CQ NYP JA1ABC PM95");
     rx(&mut qso, "CQ NYP JA3XYZ PM74");
     send(&mut qso, "JA3XYZ JA1ABC -12");
     rx(&mut qso, "JA1ABC JA3XYZ R-08");
@@ -471,7 +471,7 @@ fn nyp_repeats_what_the_peer_missed() {
     send(&mut qso, "OP TARO 73");
     // Not for ever: the peer may never hear us.
     rx(&mut qso, "JA1ABC JA3XYZ RRR");
-    assert!(qso.next_tx().is_none());
+    assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NM?");
     rx(&mut qso, "OP JIRO 73");
     assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
     assert!(qso.idle() && qso.take_contact().is_none());
@@ -502,4 +502,173 @@ fn nyp_operator_may_pick_any_cq_and_a_name_on_another_frequency() {
         assert!(qso.select_manually(&row(cq, -5.0, 900.0)));
         send(&mut qso, "JA9ZZZ JA1ABC -05");
     }
+}
+
+#[test]
+fn party_cq_scope_and_names_heard_on_the_air() {
+    use ft8_embedded::sequence::QsoOptions;
+    let party = || settings(Exchange::NewYearParty { name: "TARO" });
+    for (scope, cq) in [
+        ("", "CQ NYP JA1ABC PM95"),
+        ("DX", "CQ NYP JA1ABC PM95"),
+        ("NP", "CQ NP JA1ABC PM95"),
+    ] {
+        let options = QsoOptions {
+            cq_scope: scope,
+            ..QsoOptions::default()
+        };
+        let mut qso = Sequencer::with_options(party(), options).unwrap();
+        assert_eq!(qso.step_texts().next(), Some(("CQ", cq.into())));
+        qso.start_cq();
+        send(&mut qso, cq);
+    }
+    for (text, name) in [
+        ("XYZ / MIKI 73", "MIKI"),
+        ("XYZ OP SAKA73", "SAKA"),
+        ("OP HIRO 73 TU", "HIRO"),
+        ("XYZ NAK GL73", "NAK"),
+        ("XYZ OP OTA 73", "OTA"),
+        ("HNY XYZ/JIRO", "JIRO"),
+        ("TU XYZ JIRO", "JIRO"),
+        ("R XYZ/IWA 73", "IWA"),
+        ("RR XYZ/ TAKA", "TAKA"),
+        ("3XYZ/YOSHI 73", "YOSHI"),
+        ("3XYZ / SAI 73", "SAI"),
+    ] {
+        let mut qso = Sequencer::new(party()).unwrap();
+        assert!(qso.select(&row("CQ NYP JA3XYZ PM74", -12.0, 1470.0)));
+        send(&mut qso, "JA3XYZ JA1ABC -12");
+        rx(&mut qso, "JA1ABC JA3XYZ R-08");
+        send(&mut qso, "JA3XYZ JA1ABC RRR");
+        rx(&mut qso, text);
+        send(&mut qso, "OP TARO 73");
+        assert_eq!(
+            qso.take_contact().unwrap().name.as_deref(),
+            Some(name),
+            "{text}"
+        );
+    }
+}
+
+/// Answer a party CQ and send our name without hearing the peer's.
+fn without_peer_name<'a>() -> Sequencer<'a> {
+    let options = ft8_embedded::sequence::QsoOptions {
+        final_repeats: Some(1),
+        ..Default::default()
+    };
+    let mut s = settings(Exchange::NewYearParty { name: "TARO" });
+    s.single_shot = false;
+    let mut qso = Sequencer::with_options(s, options).unwrap();
+    assert!(qso.select(&row("CQ NYP JA3XYZ PM74", -12.0, 1470.0)));
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    send(&mut qso, "OP TARO 73");
+    assert!(qso.next_tx().is_none());
+    qso
+}
+
+#[test]
+fn party_asks_for_a_missing_name_without_an_empty_slot() {
+    let other = "JA9ZZZ JA8AAA 73";
+    let mut qso = without_peer_name();
+    for _ in 0..2 {
+        rx(&mut qso, other);
+        // The final decode of the slot arrives while the request is on the air.
+        rx(&mut qso, other);
+        send(&mut qso, "XYZ UR NM?");
+        assert!(qso.take_contact().is_none());
+    }
+    rx(&mut qso, other);
+    let contact = qso.take_contact().unwrap();
+    assert_eq!((contact.call.as_str(), contact.name), ("JA3XYZ", None));
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+
+    // The answer completes the contact, before or after the request went out.
+    for sent in [false, true] {
+        let mut qso = without_peer_name();
+        rx(&mut qso, other);
+        if sent {
+            send(&mut qso, "XYZ UR NM?");
+        }
+        rx(&mut qso, "XYZ/JIRO 73");
+        assert_eq!(qso.take_contact().unwrap().name.as_deref(), Some("JIRO"));
+        send(&mut qso, "CQ NYP JA1ABC PM95");
+    }
+}
+
+#[test]
+fn party_does_not_ask_a_peer_that_left() {
+    // A station on the air sent 73 instead of a name, then the next station.
+    let mut qso = without_peer_name();
+    rx(&mut qso, "JA7LMN/P JA3XYZ PM74");
+    assert_eq!(qso.take_contact().unwrap().name, None);
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+    // A peer calling CQ is still there to be asked.
+    let mut qso = without_peer_name();
+    rx(&mut qso, "CQ NYP JA3XYZ PM74");
+    send(&mut qso, "XYZ UR NM?");
+}
+
+#[test]
+fn party_answers_requests_meant_for_us() {
+    for text in [
+        "ABC UR NAME ?",
+        "PASS UR NAME",
+        "UR NAME?",
+        "JA3XYZ NAME?",
+        "ABC UR NM?",
+    ] {
+        // Also while our own request is waiting to go out.
+        for waiting in [false, true] {
+            let mut qso = without_peer_name();
+            if waiting {
+                rx(&mut qso, "JA9ZZZ JA8AAA 73");
+                assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NM?");
+            }
+            rx(&mut qso, text);
+            send(&mut qso, "OP TARO 73");
+            rx(&mut qso, "XYZ/JIRO 73");
+            let contact = qso.take_contact().unwrap();
+            assert_eq!(contact.name.as_deref(), Some("JIRO"), "{text}");
+        }
+    }
+    // JA6RST asking JA1OPQ on our peer's frequency.
+    let mut qso = without_peer_name();
+    rx(&mut qso, "OPQ UR NAME ?");
+    assert_eq!(qso.next_tx().unwrap().text, "XYZ UR NM?");
+    assert!(qso.take_contact().is_none());
+}
+
+#[test]
+fn step_texts_are_the_transmissions() {
+    let mut qso = Sequencer::new(settings(Exchange::NewYearParty { name: "TARO" })).unwrap();
+    let steps = |qso: &Sequencer<'_>| -> Vec<String> { qso.step_texts().map(|s| s.1).collect() };
+    assert_eq!(steps(&qso), ["CQ NYP JA1ABC PM95", "OP TARO 73"]);
+    assert!(qso.select(&row("CQ NYP JA3XYZ PM74", -12.0, 1470.0)));
+    let expected = [
+        "CQ NYP JA1ABC PM95",
+        "JA3XYZ JA1ABC PM95",
+        "JA3XYZ JA1ABC -12",
+        "JA3XYZ JA1ABC R-12",
+        "JA3XYZ JA1ABC RRR",
+        "OP TARO 73",
+        "JA3XYZ JA1ABC 73",
+    ];
+    assert_eq!(steps(&qso), expected);
+}
+
+#[test]
+fn only_the_awaited_name_is_marked() {
+    let name = row("XYZ/JIRO 73", -12.0, 1470.0);
+    let mut qso = Sequencer::new(settings(Exchange::NewYearParty { name: "TARO" })).unwrap();
+    assert!(!qso.is_peer_name(&name));
+    assert!(qso.select(&row("CQ NYP JA3XYZ PM74", -12.0, 1470.0)));
+    // Still sent to the station before us.
+    assert!(!qso.is_peer_name(&name));
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    assert!(qso.is_peer_name(&name));
+    assert!(!qso.is_peer_name(&row("OTH/HANA 73", -12.0, 1470.0)));
 }

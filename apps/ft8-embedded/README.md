@@ -51,7 +51,9 @@ cargo +stable build --release --lib --target thumbv7em-none-eabihf --manifest-pa
 
 ## 現状
 
-IC-7300MK2とWindowsの組み合わせで、通常モードの交信を確認しています。NPモードは模擬環境だけで確認しており、実際の電波での交信は未確認です。LinuxのサーバーはビルドとテストまででRaspberry Pi実機では未確認です。
+IC-7300MK2とWindowsの組み合わせで、通常モードと、新年のQSOパーティ用のNPモードの交信を確認しています。CQを出す側、呼びに行く側、移動局（`/P`）との交信を含みます。LinuxのサーバーはビルドとテストまででRaspberry Pi実機では未確認です。
+
+無線機は、サーバーが [Hamlib](https://hamlib.github.io/) のライブラリを直接呼んで操作します。`rigctld` は使いません。ライブラリは同梱していないので、別に用意してください。機種、ポート、音声の入出力は、GUIの **Setup** で選べます。
 
 送信は、免許の範囲内で、無線機の状態を見ながら行ってください。
 
@@ -61,4 +63,5 @@ GPL-3.0-onlyです。[LICENSE](LICENSE)
 
 - **mfsk-core**（Minoru Tomobeさん、GPL-3.0-only）：復号と符号化の基盤です。そのアルゴリズムはWSJT-X（Joe Taylor K1JTさんほか）に由来します。
 - **JTDX**：自動交信の選択方針と設定項目の参考にしました。
+- **Hamlib**（LGPL-2.1以降）：無線機の操作に、実行時に読み込んで使います。同梱はしていません。
 - **dxcc-json**（k0swe、Apache-2.0）：`lazarus/dxcc_entities.tsv` は、このデータから現行のDXCCエンティティを抜き出し、形式を変えたものです。

@@ -8,8 +8,10 @@ exchange-*.log
 /lazarus/lib/
 /lazarus/backup/
 /lazarus/ft8console.ini
+/lazarus/*.state
 /lazarus/*.setup.conf
 *.exe
+*.dll
 /lazarus/ft8console
 /lazarus/ft8demo
 *.lps

@@ -15,16 +15,22 @@ log=qso.csv
 # Windows: audio_in takes a name from ft8-server.exe --list-audio-in. DirectShow
 # alternative names from older settings still work.
 # Windows: audio_out takes an exact name from ft8-server.exe --list-tune-audio and
-# requires rigctld, ptt_mode=3 and USB-D. Blank disables live transmission.
+# requires rig_model, ptt_mode=3 and USB-D. Blank disables live transmission.
 audio_in=
 audio_out=
 # Windows: exercise TX timing and sequencing without audio output or PTT.
 # tx_test=true
 # Optional Windows Tune-only USB playback endpoint. List exact names with
-# ft8-server.exe --list-tune-audio. Real Tune needs rigctld with rig CAT PTT.
+# ft8-server.exe --list-tune-audio. Real Tune needs rig_model with rig CAT PTT.
 # tune_audio_out=
-# Hamlib daemon (default VFO mode), for example 127.0.0.1:4532.
-rigctld=
+# The radio: Hamlib model number (rigctl -l), serial port and speed. Blank: none.
+rig_model=
+rig_port=
+rig_speed=
+# Further Hamlib settings, for example ptt_type=RIG,dtr_state=OFF,rts_state=OFF
+rig_conf=
+# libhamlib-4.dll or libhamlib.so.4. Default: beside the server, then the system's.
+# hamlib=
 # 1: normal TX PTT, 3: data PTT on supported radios.
 ptt_mode=1
 # even: 00/30 UTC, odd: 15/45 UTC, any: next boundary.

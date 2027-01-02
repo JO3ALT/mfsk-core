@@ -60,10 +60,13 @@ type
       Shift: TShiftState; X, Y: Integer);
   private
     Host, Token, TxText: string;
-    ServerExe, ServerConfig, RigExe, RigArgs: string;
-    RigPort: Word;
-    RigProcess: TProcess;
+    ServerExe, ServerConfig: string;
     OwnCall, PeerCall: string;
+    { The line chosen in the received list, while that contact goes on. }
+    ClickedText: string;
+    { The line of this slot that the server took for the name sent to us. }
+    NameText: string;
+    StepTexts: TStringList;
     ServerId: string;
     SequenceCalls, AnsweringCq, RxHistory: Boolean;
     Monitoring, Armed, TxTest, Transmitting, DemoMonitor, DemoArmed: Boolean;
@@ -90,6 +93,8 @@ type
     PendingPcm: TStringList;
     TxHz: Double;
     procedure UpdateTxRf;
+    procedure SaveState;
+    procedure RestoreState;
     procedure AppendSequence(const Direction, SNR, Frequency, MessageText: string);
     procedure ClearSequence;
     procedure ClearReceived;
@@ -104,8 +109,6 @@ type
     procedure RunCommand(const Command: string);
     function LocalServer: Boolean;
     procedure EnsureServer;
-    procedure EnsureRig;
-    procedure StopRig;
     procedure RestartServer(const Command: string; ExpectedMode: Integer;
       const ExpectedCall: string = '');
   public
@@ -121,6 +124,10 @@ var
 implementation
 uses LazFileUtils, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
   {$IFDEF UNIX}, BaseUnix{$ELSE}, WinSock2{$ENDIF};
+
+const
+  ClickMark = 1;
+  NameMark = 2;
 
 type
   TBandPreset = record
@@ -167,11 +174,6 @@ begin
       Token := Ini.ReadString('server', 'token', '');
       ServerExe := Ini.ReadString('server', 'exe', '');
       ServerConfig := Ini.ReadString('server', 'config', '');
-      RigExe := Ini.ReadString('rigctld', 'exe', '');
-      if RigExe <> '' then
-        RigExe := ExpandFileName(CreateAbsolutePath(RigExe, ExtractFilePath(ParamStr(0))));
-      RigArgs := Ini.ReadString('rigctld', 'args', '');
-      RigPort := Ini.ReadInteger('rigctld', 'port', 4532);
     finally
       Ini.Free;
     end;
@@ -186,6 +188,7 @@ begin
   Waterfall.OnMouseDown := @WaterfallMouseDown;
   Waterfall.PopupParent := Self;
   PendingPcm := TStringList.Create;
+  StepTexts := TStringList.Create;
   TxHz := 1500;
   Waterfall.SetMarker(TxHz);
 
@@ -292,7 +295,7 @@ procedure TFt8Console.ShowResponse(Lines: TStrings);
 var Fields: TStringList; I, Offset, VisibleRows: Integer; Target, WatchHz, Frequency: Double;
   SelectionKey: string;
   SlotId, Activity, AutoError, Mode, Stage, Ack, Repeats: string;
-  AppendRx, EarlyRx, FollowTail: Boolean;
+  AppendRx, EarlyRx: Boolean;
   NumberFormat: TFormatSettings;
 begin
   if Lines[0] = 'OK RIG_FREQ' then
@@ -316,6 +319,7 @@ begin
     Fields.QuoteChar := #0;
     TxText := '';
     WatchHz := -1;
+    NameText := '';
     SlotId := '';
     Activity := '';
     AutoError := '';
@@ -327,6 +331,8 @@ begin
         TxHz := StrToFloatDef(Copy(Lines[I], 7, MaxInt), TxHz, NumberFormat)
       else if Copy(Lines[I], 1, 8) = 'AUTOSEQ' + #9 then
         AutoSeqMode := StrToIntDef(Copy(Lines[I], 9, MaxInt), -1)
+      else if Copy(Lines[I], 1, 10) = 'PEER_NAME' + #9 then
+        NameText := Copy(Lines[I], 11, MaxInt)
       else if Copy(Lines[I], 1, 9) = 'WATCH_HZ' + #9 then
         WatchHz := StrToFloatDef(Copy(Lines[I], 10, MaxInt), -1, NumberFormat)
       else if Copy(Lines[I], 1, 8) = 'RX_SLOT' + #9 then
@@ -385,6 +391,7 @@ begin
       end
       else if Copy(Lines[I], 1, 13) = 'SEQ_PROGRESS' + #9 then
       begin
+        StepTexts.Clear;
         Fields.DelimitedText := Lines[I];
         if Fields.Count = 5 then
         begin
@@ -393,6 +400,11 @@ begin
           Ack := Fields[3];
           Repeats := Fields[4];
         end;
+      end
+      else if Copy(Lines[I], 1, 9) = 'SEQ_STEP' + #9 then
+      begin
+        Fields.DelimitedText := Lines[I];
+        if Fields.Count = 3 then StepTexts.Values[Fields[1]] := Fields[2];
       end
       else if Copy(Lines[I], 1, 10) = 'SEQ_CALLS' + #9 then
       begin
@@ -403,6 +415,7 @@ begin
           OwnCall := Fields[1];
           PeerCall := Fields[2];
           if PeerCall = '-' then PeerCall := '';
+          if PeerCall = '' then ClickedText := '';
           AnsweringCq := Fields[3] = '1';
         end;
       end
@@ -492,7 +505,6 @@ begin
     if (Lines[0] = 'OK SLOT') and (SlotId <> '') then
     begin
       VisibleRows := Max(1, RxList.ClientHeight div Max(1, RxList.ItemHeight));
-      FollowTail := RxList.TopIndex + VisibleRows >= RxList.Items.Count;
       AppendRx := (SlotId <> DisplayedRxSlot) and (EarlyRx or (SlotId <> LastFinalRxSlot));
       if SlotId <> DisplayedRxSlot then
       begin
@@ -532,7 +544,7 @@ begin
           RxList.Items.Delete(0);
           RxSelections.Delete(0);
         end;
-        if FollowTail then RxList.TopIndex := Max(0, RxList.Items.Count - VisibleRows);
+        RxList.TopIndex := Max(0, RxList.Items.Count - VisibleRows);
       end;
     end;
     StatusLabel.Caption := Lines[0];
@@ -548,54 +560,36 @@ end;
 procedure TFt8Console.ShowProgress(const Mode, Stage, Acknowledgement, Repeats: string);
 var
   Current: Integer;
-  StateText, Addressed, CqCall, CqPrefix, NameExchange: string;
+  StateText: string;
 
+  { The text the server would send, or the description when it has none. }
   procedure Step(Row: Integer; const Code, Description: string);
+  var Text: string;
   begin
+    Text := StepTexts.Values[Code];
+    if Text = '' then Text := Description;
     ProgressGrid.Cells[0, Row] := IntToStr(Row);
-    ProgressGrid.Cells[1, Row] := Description;
     if Code = Stage then
     begin
       Current := Row;
       ProgressGrid.Cells[0, Row] := '> ' + IntToStr(Row);
-      if (TxText <> '') and (Code <> 'NAME') then
-        ProgressGrid.Cells[1, Row] := TxText;
+      if TxText <> '' then Text := TxText;
     end;
+    ProgressGrid.Cells[1, Row] := Text;
   end;
 
 begin
   Current := 0;
   ProgressGrid.RowCount := 8;
-  CqPrefix := 'CQ ';
-  if Mode = 'NP' then CqPrefix := CqPrefix + 'NP ';
-  CqCall := OwnCall;
-  if AnsweringCq then CqCall := PeerCall;
-  if CqCall = '' then Step(1, 'CQ', 'CQ / wait for a caller')
-  else Step(1, 'CQ', CqPrefix + CqCall);
-  if (PeerCall <> '') and (OwnCall <> '') then
-  begin
-    Addressed := PeerCall + ' ' + OwnCall + ' ';
-    Step(2, 'GRID', Addressed + '<grid> (if used)');
-    Step(3, 'REPORT', Addressed + '<report>');
-    Step(4, 'ROGER', Addressed + 'R<report>');
-    Step(5, 'ACK', Addressed + Acknowledgement);
-    if Mode = 'NP' then
-    begin
-      NameExchange := 'OP <name>73';
-      if (Stage = 'NAME') and (TxText <> '') then NameExchange := TxText;
-      Step(6, 'NAME', NameExchange + ' (' + OwnCall + ' / ' + PeerCall + ')');
-    end
-    else Step(6, 'FINAL', Addressed + '73');
-  end
-  else
-  begin
-    Step(2, 'GRID', 'Grid reply (when answering a CQ with a grid)');
-    Step(3, 'REPORT', 'Signal report (+/- dB)');
-    Step(4, 'ROGER', 'Roger report (R+/- dB)');
-    Step(5, 'ACK', 'Acknowledge (' + Acknowledgement + ')');
-    if Mode = 'NP' then Step(6, 'NAME', 'Exchange OP name and 73')
-    else Step(6, 'FINAL', 'Closing 73');
-  end;
+  Step(1, 'CQ', 'CQ / wait for a caller');
+  if AnsweringCq and (PeerCall <> '') then
+    ProgressGrid.Cells[1, 1] := 'CQ from ' + PeerCall;
+  Step(2, 'GRID', 'Grid reply (when answering a CQ with a grid)');
+  Step(3, 'REPORT', 'Signal report (+/- dB)');
+  Step(4, 'ROGER', 'Roger report (R+/- dB)');
+  Step(5, 'ACK', 'Acknowledge (' + Acknowledgement + ')');
+  if Mode = 'NP' then Step(6, 'NAME', 'Exchange OP name and 73')
+  else Step(6, 'FINAL', 'Closing 73');
   Step(7, 'DONE', 'Complete');
   ProgressGrid.Row := Max(1, Current);
   if Current = 0 then StateText := 'Idle'
@@ -609,6 +603,7 @@ var Column: Integer;
 begin
   SequenceGrid.RowCount := 2;
   for Column := 0 to 4 do SequenceGrid.Cells[Column, 1] := '';
+  SequenceGrid.Objects[0, 1] := nil;
   SequenceSlot := '';
   LastWaterfallSlot := '';
   LastTxSlot := '';
@@ -617,17 +612,14 @@ end;
 
 procedure TFt8Console.AppendSequence(const Direction, SNR, Frequency, MessageText: string);
 const MaxRows = 2048;
-var Row, PreviousTop: Integer; FollowTail: Boolean;
+var Row: Integer;
 begin
-  PreviousTop := SequenceGrid.TopRow;
-  FollowTail := PreviousTop + SequenceGrid.VisibleRowCount >= SequenceGrid.RowCount;
   if (SequenceGrid.RowCount = 2) and (SequenceGrid.Cells[0, 1] = '') then Row := 1
   else if SequenceGrid.RowCount >= MaxRows + 1 then
   begin
     SequenceGrid.DeleteRow(1);
     SequenceGrid.RowCount := MaxRows + 1;
     Row := MaxRows;
-    PreviousTop := Max(1, PreviousTop - 1);
   end
   else
   begin
@@ -639,8 +631,15 @@ begin
   SequenceGrid.Cells[2, Row] := SNR;
   SequenceGrid.Cells[3, Row] := Frequency;
   SequenceGrid.Cells[4, Row] := MessageText;
-  if FollowTail then SequenceGrid.Row := Row
-  else SequenceGrid.TopRow := PreviousTop;
+  { The colour stays with the row; the objects are only marks. }
+  SequenceGrid.Objects[0, Row] := nil;
+  if (Direction = 'RX') and (MessageText <> '') then
+    if MessageText = NameText then SequenceGrid.Objects[0, Row] := TObject(PtrUInt(NameMark))
+    else if MessageText = ClickedText then SequenceGrid.Objects[0, Row] := TObject(PtrUInt(ClickMark));
+  { Cells whose text stays the same, such as an empty dB, keep their old colour. }
+  SequenceGrid.Invalidate;
+  SequenceGrid.Row := Row;
+  SequenceGrid.TopRow := Max(1, SequenceGrid.RowCount - SequenceGrid.VisibleRowCount);
 end;
 
 procedure TFt8Console.UpdateTxRf;
@@ -690,7 +689,9 @@ var
   NormalText: TColor;
 begin
   Button := Sender as TSpeedButton;
-  if not Transmitting or ((Button = ArmButton) and not Armed) then Exit;
+  { Yellow while sending is enabled, red while it is on the air. }
+  if (Button = ArmButton) and not Armed then Exit;
+  if (Button = HaltButton) and not Transmitting then Exit;
   Area := Rect(1, 1, Button.Width - 1, Button.Height - 1);
   with Button.Canvas do
   begin
@@ -723,6 +724,7 @@ begin
   if DemoMode then Exit;
   if TxParityButton.Down then RunCommand('SET_TX_PARITY odd')
   else RunCommand('SET_TX_PARITY even');
+  SaveState;
 end;
 
 procedure TFt8Console.TuneClick(Sender: TObject);
@@ -837,9 +839,10 @@ begin
 end;
 
 procedure TFt8Console.SetupClick(Sender: TObject);
-var Values, Reply: TStringList; I, Mode: Integer;
+var Values, Devices, Reply: TStringList; I, Mode: Integer;
 begin
   Values := TStringList.Create;
+  Devices := TStringList.Create;
   try
     try
       Reply := Request('GET_SETUP');
@@ -850,8 +853,24 @@ begin
       finally
         Reply.Free;
       end;
+      { Without the lists the current radio and devices can only be kept. }
+      Screen.Cursor := crHourGlass;
+      try
+        try
+          Reply := Request('DEVICES');
+          try
+            Devices.Assign(Reply);
+          finally
+            Reply.Free;
+          end;
+        except
+          on E: Exception do StatusLabel.Caption := E.Message;
+        end;
+      finally
+        Screen.Cursor := crDefault;
+      end;
       { Polling goes on behind the dialog; the server disables TX without it. }
-      case EditServerSetup(Self, Values) of
+      case EditServerSetup(Self, Values, Devices) of
         scServer:
           begin
             Mode := StrToInt(Values.Values['auto_seq']);
@@ -868,6 +887,7 @@ begin
       on E: Exception do StatusLabel.Caption := E.Message;
     end;
   finally
+    Devices.Free;
     Values.Free;
   end;
 end;
@@ -927,6 +947,8 @@ begin
       end;
       if not Reconnected then
         raise Exception.Create('Server reconfiguration accepted. Press Monitor to reconnect.');
+      RestoreState;
+      InitialDialPending := True;
       if ResumeMonitor then RunCommand('MONITOR 1');
       if DemoMode then StatusLabel.Caption := 'DEMO | restarted with ' + 'AutoSeq ' + IntToStr(AutoSeqMode)
       else StatusLabel.Caption := 'Server restarted | ' + 'AutoSeq ' + IntToStr(AutoSeqMode);
@@ -1053,11 +1075,26 @@ end;
 procedure TFt8Console.PrepareSequenceCell(Sender: TObject; ACol, ARow: Integer;
   AState: TGridDrawState);
 begin
-  if (ARow > 0) and (SequenceGrid.Cells[1, ARow] = 'RX') then
+  if ARow = 0 then Exit;
+  { The newest row is the selected one. Its colour must not depend on that. }
+  SequenceGrid.Canvas.Brush.Color := clWindow;
+  SequenceGrid.Canvas.Font.Color := clWindowText;
+  if SequenceGrid.Cells[1, ARow] = 'RX' then
   begin
-    if Assigned(Dxcc) then
+    if SequenceGrid.Objects[0, ARow] = TObject(PtrUInt(NameMark)) then
+      SetDecodeColors(SequenceGrid.Canvas, dmOwnCall)
+    else if SequenceGrid.Objects[0, ARow] = TObject(PtrUInt(ClickMark)) then
+      { Close to the colour of calls to this station, but lighter. }
+      SequenceGrid.Canvas.Brush.Color := RGBToColor(255, 170, 125)
+    else if Assigned(Dxcc) then
       SetDecodeColors(SequenceGrid.Canvas, Dxcc.Classify(SequenceGrid.Cells[4, ARow], OwnCall));
     if ACol = 4 then EnlargeMessageFont(SequenceGrid.Canvas.Font);
+  end
+  else if SequenceGrid.Cells[1, ARow] <> '' then
+  begin
+    { Own transmissions. }
+    SequenceGrid.Canvas.Brush.Color := RGBToColor(0, 120, 215);
+    SequenceGrid.Canvas.Font.Color := clWhite;
   end;
 end;
 
@@ -1096,6 +1133,8 @@ begin
   if RxList.ItemIndex < 0 then Exit;
   Key := RxSelections[RxList.ItemIndex];
   if Key = '' then Exit;
+  ClickedText := RxList.Items[RxList.ItemIndex];
+  Delete(ClickedText, 1, Pos(' Hz  ', ClickedText) + 4);
   if RxHistory then
     RunCommand('SELECT ' + Key)
   else
@@ -1114,7 +1153,6 @@ begin
   LiveTimer.Enabled := False;
   PendingPcm.Free;
   RxSelections.Free;
-  RigProcess.Free;
   FreeAndNil(Dxcc);
   SeenSequenceRows.Free;
   DemoSettings.Free;
@@ -1138,9 +1176,10 @@ begin
   begin
     InitialDialPending := True;
     try
-      EnsureRig;
       EnsureServer;
       PollStatus(Sender);
+      RestoreState;
+      if not Monitoring then RunCommand('MONITOR 1');
     except
       on E: Exception do StatusLabel.Caption := E.Message;
     end;
@@ -1150,51 +1189,6 @@ end;
 function TFt8Console.LocalServer: Boolean;
 begin
   Result := not DemoMode and (Copy(Host, 1, 4) = '127.');
-end;
-
-{ Use a running rigctld, or start the configured one. Reception and settings
-  can still be checked without it, so a failure only warns. }
-procedure TFt8Console.EnsureRig;
-var Started: QWord; Problem: string;
-begin
-  if not LocalServer or (RigExe = '') or PortOpen(RigPort) then Exit;
-  Problem := '';
-  StatusLabel.Caption := 'Starting rigctld…';
-  StatusLabel.Update;
-  Screen.Cursor := crHourGlass;
-  try
-    if not FileExists(RigExe) then Problem := 'Not found: ' + RigExe
-    else
-    begin
-      FreeAndNil(RigProcess);
-      RigProcess := TProcess.Create(nil);
-      RigProcess.Executable := RigExe;
-      CommandToList(RigArgs, RigProcess.Parameters);
-      RigProcess.Options := [poNoConsole];
-      try
-        RigProcess.Execute;
-        Started := GetTickCount64;
-        while not PortOpen(RigPort) and RigProcess.Running
-          and (GetTickCount64 - Started < 15000) do Sleep(100);
-      except
-        on E: Exception do Problem := E.Message;
-      end;
-      if (Problem = '') and not PortOpen(RigPort) then
-        Problem := 'Check that the radio is on and that no other program uses its COM port.';
-    end;
-  finally
-    Screen.Cursor := crDefault;
-  end;
-  if Problem <> '' then
-    MessageDlg('rigctld did not start.' + LineEnding + Problem, mtWarning, [mbOK], 0);
-end;
-
-{ Call only after the FT8 server has gone: it needs rigctld to release PTT. }
-procedure TFt8Console.StopRig;
-begin
-  if RigExe = '' then Exit;
-  if not StopListener(RigPort, RigExe) and Assigned(RigProcess) and RigProcess.Running then
-    RigProcess.Terminate(0);
 end;
 
 { Use a running server, or start the configured one on this computer. }
@@ -1245,6 +1239,7 @@ end;
 procedure TFt8Console.FormClosing(Sender: TObject; var CloseAction: TCloseAction);
 var Started: QWord;
 begin
+  SaveState;
   if not LocalServer then Exit;
   PollTimer.Enabled := False;
   LiveTimer.Enabled := False;
@@ -1255,10 +1250,9 @@ begin
     Started := GetTickCount64;
     while PortOpen(Port) and (GetTickCount64 - Started < 20000) do Sleep(50);
     if PortOpen(Port) then
-      raise Exception.Create('it is still running, so rigctld was left on as well.');
-    StopRig;
+      raise Exception.Create('it is still running.');
   except
-    on E: EServerAbsent do StopRig;
+    on E: EServerAbsent do ;
     on E: Exception do
       if MessageDlg('The server did not stop: ' + E.Message + LineEnding
         + 'Check that the radio is receiving. Close the console anyway?',
@@ -1290,6 +1284,46 @@ begin
   Hz := Round(200 + EnsureRange(X, 0, Waterfall.ClientWidth - 1) * 2800 /
     (Waterfall.ClientWidth - 1));
   RunCommand('SET_TX_HZ ' + IntToStr(Hz));
+  SaveState;
+end;
+
+{ The TX frequency and slot. Kept apart from the ini, which the user edits and
+  which holds the token. Also written at each change, for an unexpected end. }
+procedure TFt8Console.SaveState;
+var State: TIniFile;
+begin
+  { Nothing is known before the server has answered. }
+  if DemoMode or (TxParity = '') then Exit;
+  try
+    State := TIniFile.Create(ChangeFileExt(ParamStr(0), '.state'));
+    try
+      State.WriteInteger('tx', 'hz', Round(TxHz));
+      if TxParity <> 'any' then State.WriteString('tx', 'parity', TxParity);
+    finally
+      State.Free;
+    end;
+  except
+    on E: Exception do StatusLabel.Caption := 'TX settings not saved: ' + E.Message;
+  end;
+end;
+
+{ A restarted server begins with the values of its configuration. One that is
+  already receiving or sending keeps its own. }
+procedure TFt8Console.RestoreState;
+var State: TIniFile; Hz: Integer; Parity: string;
+begin
+  if DemoMode or Monitoring or Armed then Exit;
+  State := TIniFile.Create(ChangeFileExt(ParamStr(0), '.state'));
+  try
+    Hz := State.ReadInteger('tx', 'hz', 0);
+    Parity := State.ReadString('tx', 'parity', '');
+  finally
+    State.Free;
+  end;
+  if (Hz >= 200) and (Hz <= 3000) and (Hz <> Round(TxHz)) then
+    RunCommand('SET_TX_HZ ' + IntToStr(Hz));
+  if ((Parity = 'even') or (Parity = 'odd')) and (Parity <> TxParity) then
+    RunCommand('SET_TX_PARITY ' + Parity);
 end;
 
 procedure TFt8Console.PollLive(Sender: TObject);

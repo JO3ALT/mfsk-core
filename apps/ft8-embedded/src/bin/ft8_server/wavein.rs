@@ -89,7 +89,10 @@ pub fn inputs() -> Vec<(u32, String)> {
             if unsafe { waveInGetDevCapsW(id as usize, caps.as_mut_ptr(), size) } != 0 {
                 return None;
             }
-            Some((id, text(&unsafe { caps.assume_init() }.name)))
+            Some((
+                id,
+                text(&unsafe { caps.assume_init() }.name).trim_end().into(),
+            ))
         })
         .collect()
 }
@@ -108,11 +111,12 @@ fn find(name: &str) -> io::Result<u32> {
             .map(|(id, _)| *id)
             .collect()
     } else {
-        // This API cuts names to 31 characters.
+        // This API cuts names to 31 characters, perhaps after a space.
         let units: Vec<u16> = name.encode_utf16().take(31).collect();
+        let listed = String::from_utf16_lossy(&units);
         devices
             .iter()
-            .filter(|(_, label)| label.encode_utf16().eq(units.iter().copied()))
+            .filter(|(_, label)| label == listed.trim_end())
             .map(|(id, _)| *id)
             .collect()
     };
@@ -124,6 +128,14 @@ fn find(name: &str) -> io::Result<u32> {
         )),
         _ => Err(io::Error::other("audio input device name is ambiguous")),
     }
+}
+
+/// The listed name of a configured input that is present.
+pub fn listed_name(name: &str) -> Option<String> {
+    let id = find(name).ok()?;
+    inputs()
+        .into_iter()
+        .find_map(|(other, label)| (other == id).then_some(label))
 }
 
 pub struct Recorder {

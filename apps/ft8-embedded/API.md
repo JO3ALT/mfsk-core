@@ -1,6 +1,6 @@
 # プログラム間 API
 
-FT8 システムを構成するプログラム間の通信と、受け渡しに使うファイルをまとめます。2026年12月31日時点の実装に基づきます。操作方法は [サーバーと GUI の手順](lazarus/README.md)、Rust ライブラリの API は [クレート仕様](SPECIFICATION.md) を参照してください。
+FT8 システムを構成するプログラム間の通信と、受け渡しに使うファイルをまとめます。2027年1月2日時点の実装に基づきます。操作方法は [サーバーと GUI の手順](lazarus/README.md)、Rust ライブラリの API は [クレート仕様](SPECIFICATION.md) を参照してください。
 
 ## 全体像
 
@@ -8,7 +8,7 @@ FT8 システムを構成するプログラム間の通信と、受け渡しに�
 ft8console（GUI）
   │  TCP・1行テキスト（トークン付き）
   ▼
-ft8-server ──TCP──▶ rigctld ──シリアル CI-V──▶ 無線機（周波数・PTT）
+ft8-server（libhamlib を読み込む） ──シリアル CI-V──▶ 無線機（周波数・PTT）
   │
   ├──waveIn / arecord ◀── USB 音声入力（受信）
   ├──waveOut / aplay ──▶ USB 音声出力（送信・Tune）
@@ -18,11 +18,10 @@ ft8-server ──TCP──▶ rigctld ──シリアル CI-V──▶ 無線機
 | 経路 | 方式 | 現在の接続先 |
 |---|---|---|
 | GUI → サーバー | TCP、1接続1コマンド | `127.0.0.1:14532` |
-| サーバー → rigctld | TCP、Hamlib の標準プロトコル | `127.0.0.1:4532` |
-| rigctld → 無線機 | シリアル CI-V（Hamlib が担当） | `COM7`、38,400 bps |
+| サーバー → 無線機 | libhamlib の関数を直接呼ぶ。シリアル CI-V | `COM7`、38,400 bps |
 | 音声入力 → サーバー | Windows は waveIn、Linux は `arecord` | 無線機の USB 音声 |
 | サーバー → 音声出力 | Windows は waveOut、Linux は `aplay` | 無線機の USB 音声 |
-| GUI → 各プログラム | プロセスの起動と終了 | `ft8console.ini` |
+| GUI → サーバー | プロセスの起動と終了 | `ft8console.ini` |
 
 GUI が無線機や音声デバイスを直接操作することはありません。
 
@@ -62,6 +61,7 @@ GUI が無線機や音声デバイスを直接操作することはありませ�
 | `LIVE_SLOTS <cursor>` | Windows 専用。`cursor` より後の受信音声を `PCM<TAB>id<TAB>UTCスロット<TAB>hex` で返す。1行は100 ms。最初は `0` を渡す |
 | `LIVE <cursor>` | 同じ内容を UTC スロット番号なしで返す |
 | `GET_SETUP` | 変更できる設定を `CFG<TAB>key=value` で返す |
+| `DEVICES` | 選べる無線機 `RIG<TAB>番号<TAB>メーカー<TAB>機種`、`SERIAL`、`AUDIO_IN`、`AUDIO_OUT` を返す。`AUDIO_IN_NOW` は今の入力の名前、`NOTE` は一覧を作れなかった理由 |
 | `RIG_FREQ` | 無線機のダイヤル周波数を `FREQ<TAB>Hz` で返す |
 
 送信中の `LIVE_SLOTS` と `LIVE` は `LIVE_BLOCKED` を返します。
@@ -105,10 +105,11 @@ GUI が無線機や音声デバイスを直接操作することはありませ�
 - 再起動の完了は、`STATUS` の `SERVER_ID` が変わったことで判断します。進行中の交信、受信履歴、送信許可は消えます。
 - `SHUTDOWN` の応答時点では、まだ PTT 解除の途中のことがあります。待ち受けポートが閉じると終了処理は完了です。
 
-`SETUP` で変えられる設定は次のとおりです。トークン、音声デバイス、無線機の接続先は変えられません。
+`SETUP` で変えられる設定は次のとおりです。トークンと待受アドレスは変えられません。
 
 | 分類 | キー |
 |---|---|
+| 無線機と音声 | `rig_model`、`rig_port`、`rig_speed`、`audio_in`、`audio_out`、`tune_audio_out` |
 | 局 | `call`、`grid`、`mode`（`standard` / `np`）、`name`、`ant`、`rig` |
 | 進行 | `auto_seq`、`caller_priority`、`single_shot`、`search_cq`、`answer_worked`、`treat_73_as_cq`、`halt_if_peer_answers_other` |
 | CQ と文 | `cq_grid`、`reply_grid`、`cq_scope`、`strict_cq_scope`、`send_rrr` |
@@ -138,10 +139,12 @@ PCM の `<hex>` は、8 kHz・モノラル・符号付き16ビット・リトル
 | `RX` | 行番号、SNR（dB）、音声周波数（Hz）、本文 |
 | `AUTOSEQ` | AutoSeq のモード |
 | `TX_HZ` | 送信音声周波数 |
-| `WATCH_HZ` | 交信相手の音声周波数。相手がいるときだけ |
+| `PEER_NAME` | 交信相手の名前と判断した受信文。受信したスロットの間だけ |
+| `WATCH_HZ` | 交信相手の音声周波数。相手がいるときと、交信が終わった受信スロットの間だけ |
 | `TX` | 次に送る周波数と文。予定があるときだけ |
 | `SERVER_ID` | 起動ごとに変わる識別子 |
 | `SEQ_PROGRESS` | 方式（`FT8` / `NP`）、段階、確認文（`RR73` / `RRR`）、送信回数 |
+| `SEQ_STEP` | 段階（`CQ` など）と、その段階で実際に送る文。段階ごとに1行。相手がいない間は、相手宛ての段階を省く |
 | `SEQ_CALLS` | 自局、相手（いなければ `-`）、CQ に応答中なら `1` |
 | `AUTO_RUN` | 受信許可、送信許可、動作（`IDLE` / `RX` / `TX` / `TX TEST` / `TUNE` / `TUNE TEST`） |
 | `TX_PARITY` | `any` / `even` / `odd` |
@@ -158,19 +161,30 @@ UTC スロットは、UNIX 時刻（秒）を15で割った整数です。偶数
 
 段階は `IDLE`（待機）、`CQ`、`GRID`（グリッドで応答）、`REPORT`（レポート）、`ROGER`（R 付きレポート）、`ACK`（RR73 / RRR）、`FINAL`（73）、`NAME`（NP の名前交換）、`DONE`（完了）です。
 
-## サーバー ↔ rigctld
+## サーバー → 無線機（Hamlib）
 
-Hamlib の標準プロトコルを、既定の VFO モードで使います。1行ずつ送り、応答を待ちます。タイムアウトは3秒です。
+`libhamlib-4.dll`（Linux は `libhamlib.so.4`）を実行時に読み込み、関数を直接呼びます。無線機を操作するのは専用のスレッドだけで、ほかの処理はその答えを4秒まで待ちます。
 
-| 要求 | 応答 | 用途 |
-|---|---|---|
-| `f` | 周波数（Hz） | ダイヤルの読み取り |
-| `F <Hz>` | `RPRT 0` | ダイヤルの設定 |
-| `t` | `0` は受信、`1`〜`3` は送信 | PTT の確認 |
-| `T 0` | `RPRT 0` | PTT 解除 |
-| `T <ptt_mode>` | `RPRT 0` | PTT オン。Windows の送信と Tune は `3`（データ） |
-| `m` | モードと帯域幅の2行 | `PKTUSB`（USB-D）の確認 |
-| `s` | スプリットと送信 VFO の2行 | スプリット解除の確認 |
+| 関数 | 用途 |
+|---|---|
+| `rig_init`、`rig_set_conf`、`rig_open` | 設定してポートを開く |
+| `rig_get_freq`、`rig_set_freq` | ダイヤルの読み取りと設定 |
+| `rig_get_ptt`、`rig_set_ptt` | PTT の確認と操作。Windows の送信と Tune は `3`（データ） |
+| `rig_get_mode` | `PKTUSB`（USB-D）の確認 |
+| `rig_get_split_vfo` | スプリット解除の確認 |
+
+- ポートは最初の操作のときに開き、サーバーの終了時に閉じます。開いている間、ほかのソフトは同じ COM ポートを使えません。
+- 入出力エラーのとき、または3回続けて失敗したときは、ポートを閉じ、次の操作で開き直します。
+- 時間切れになった操作は、順番が来ても実行しません。ただし PTT の解除は、遅れても必ず実行します。
+
+設定は `server.conf` に書きます。
+
+| キー | 内容 |
+|---|---|
+| `rig_model` | Hamlib のモデル番号（IC-7300MK2 は 3094）。空なら無線機を使わない |
+| `rig_port`、`rig_speed` | `COM7` や `/dev/ttyUSB0`、ボーレート |
+| `rig_conf` | そのほかの Hamlib の設定。`名前=値` をコンマで区切る |
+| `hamlib` | ライブラリの場所。省略すると、サーバーと同じフォルダー、次にシステムから探す |
 
 通常送信の順序は次のとおりです。
 
@@ -238,12 +252,10 @@ GUI は `STATUS` の応答に `LIVE_PCM<TAB>1` があるかどうかで、2つ�
 | 節 | キー |
 |---|---|
 | `[server]` | `host`、`port`、`token`、`exe`、`config` |
-| `[rigctld]` | `exe`、`args`、`port`。`port` は `args` の `-t` と同じ値にする |
 
-- **起動**：rigctld、サーバーの順です。動いているものはそのまま使います。
-- **終了**：`SHUTDOWN` を送り、サーバーのポートが閉じた後で rigctld を終了します。逆の順にすると PTT を切れなくなるためです。
+- **起動**：動いているサーバーがあれば、そのまま使います。
+- **終了**：`SHUTDOWN` を送り、サーバーのポートが閉じるのを待ちます。
 - 接続先が `127.` で始まる場合だけ行います。
-- rigctld は、`[rigctld]` の `exe` と同じ実行ファイルの場合だけ終了します（Windows）。
 
 ## ファイル
 
@@ -254,6 +266,7 @@ GUI は `STATUS` の応答に `LIVE_PCM<TAB>1` があるかどうかで、2つ�
 | `server-tx.conf` など | 利用者、サーバー | サーバーの設定。`key=value`、UTF-8 |
 | `server-tx.level` など | サーバー | Output の値（0〜100）。設定ファイルと同じ場所・名前で拡張子が `.level` |
 | `ft8console.ini` | 利用者 | GUI の接続先と起動設定 |
+| `ft8console.state` | GUI | 最後に使った送信音声周波数と送信スロット。再起動後に `SET_TX_HZ` と `SET_TX_PARITY` で戻す |
 | `qso.csv` | サーバー | 交信ログ。BOM なし UTF-8 |
 | `qso.adi` | サーバー | LoTW などに使う ADIF。備考は入れない |
 | `exchange-YYYYMMDD.log` | サーバー | やり取りの記録。日付と時刻は UTC |
@@ -272,6 +285,7 @@ utc_unix_seconds,call,sent_report,received_report,frequency_hz,band,mode,grid,st
 
 | 種類 | 内容 |
 |---|---|
+| `NAME` | 受信履歴から補った相手の名前 |
 | `RX` | `early`（速報）または `new`（確定で増えた行）、UTC スロット、SNR、周波数、本文 |
 | `TX` | UTC スロット、周波数、本文、`sent` またはエラー |
 | `CLICK` | 選んだ受信行の本文 |

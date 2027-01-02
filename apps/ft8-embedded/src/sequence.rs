@@ -163,6 +163,9 @@ struct Lapsed {
     calls_left: u8,
 }
 
+/// Times to ask a peer whose name did not arrive.
+const NAME_REQUESTS: u8 = 2;
+
 pub struct Sequencer<'a> {
     settings: Settings<'a>,
     options: QsoOptions<'a>,
@@ -177,6 +180,10 @@ pub struct Sequencer<'a> {
     own_name_sent: bool,
     /// Receive calls left to catch the peer's name after our last transmission.
     name_wait: u8,
+    /// The next transmission asks for the peer's name.
+    asking_name: bool,
+    /// Times we asked for the name in this contact.
+    name_requests: u8,
     /// Messages sent again because the peer repeated its own.
     repairs: u8,
     completed: Option<Contact>,
@@ -243,7 +250,8 @@ fn cq_scope(text: &str) -> Option<&str> {
 fn cq_message(settings: &Settings<'_>, options: &QsoOptions<'_>) -> String {
     let scope = match settings.exchange {
         Exchange::Standard => options.cq_scope,
-        Exchange::NewYearParty { .. } => "NP",
+        Exchange::NewYearParty { .. } if options.cq_scope == "NP" => "NP",
+        Exchange::NewYearParty { .. } => "NYP",
     };
     let mut message = String::from("CQ ");
     if !scope.is_empty() {
@@ -259,6 +267,22 @@ fn cq_message(settings: &Settings<'_>, options: &QsoOptions<'_>) -> String {
 }
 
 impl<'a> Sequencer<'a> {
+    /// What this station sends at each step of the contact, as `(stage, text)`.
+    /// Steps addressed to a station are left out while there is none.
+    pub fn step_texts(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        [
+            ("CQ", Stage::Calling),
+            ("GRID", Stage::Grid),
+            ("REPORT", Stage::Report),
+            ("ROGER", Stage::RogerReport),
+            ("ACK", Stage::Acknowledge),
+            ("NAME", Stage::Name),
+            ("FINAL", Stage::Final),
+        ]
+        .into_iter()
+        .filter_map(|(code, stage)| Some((code, self.text_for(stage)?)))
+    }
+
     pub fn tx_frequency_hz(&self) -> f32 {
         self.settings.tx_frequency_hz
     }
@@ -343,6 +367,8 @@ impl<'a> Sequencer<'a> {
             peer_name: None,
             own_name_sent: false,
             name_wait: 0,
+            asking_name: false,
+            name_requests: 0,
             repairs: 0,
             completed: None,
             recorded: false,
@@ -649,6 +675,10 @@ impl<'a> Sequencer<'a> {
                 self.repair(Stage::Name);
                 continue;
             }
+            if self.peer_left(&row.text) {
+                self.finish();
+                return;
+            }
             let mut words = words(&row.text);
             if words.next() != Some(self.settings.call) || words.next() != self.peer.as_deref() {
                 continue;
@@ -692,6 +722,12 @@ impl<'a> Sequencer<'a> {
         if self.name_wait > 0 {
             self.name_wait -= 1;
             if self.name_wait == 0 {
+                if self.name_requests < NAME_REQUESTS {
+                    self.name_requests += 1;
+                    self.asking_name = true;
+                    self.refresh_plan();
+                    return;
+                }
                 // The reports were confirmed: keep the contact without a name.
                 self.finish();
                 return;
@@ -811,6 +847,11 @@ impl<'a> Sequencer<'a> {
                 return;
             }
         }
+        if self.asking_name {
+            self.asking_name = false;
+            self.wait_for_name();
+            return;
+        }
         if self.stage == Stage::Name {
             self.own_name_sent = true;
             if self.peer_name.is_some() {
@@ -834,10 +875,7 @@ impl<'a> Sequencer<'a> {
             {
                 self.advance(Stage::Name);
             } else if self.stage == Stage::Name {
-                // The peer answers in the slot after ours, or a hand-sent name
-                // one later: early and final decodes of two slots.
-                self.plan = None;
-                self.name_wait = 4;
+                self.wait_for_name();
             } else if self.recorded {
                 self.finish();
             } else {
@@ -921,63 +959,21 @@ impl<'a> Sequencer<'a> {
         Some((peer, stage, received))
     }
 
-    /// The peer's name in a free-text message. Operators type these by hand:
-    /// OP JIRO 73, XYZ/JIRO 73, XYZ JIRO 73, JIRO TU 73, OP JIRO HNY73, ...
+    /// Whether `receive` would take this message for the peer's name.
+    pub fn is_peer_name(&self, row: &DecodedMessage) -> bool {
+        self.name_from(row).is_some()
+    }
+
+    /// The peer's name, if this step of the contact waits for one.
     fn name_from<'r>(&self, row: &'r DecodedMessage) -> Option<&'r str> {
-        const FILLERS: [&str; 34] = [
-            "OP", "NAME", "MY", "IS", "DE", "UR", "TU", "TNX", "TKS", "THX", "FB", "GL", "HNY",
-            "ES", "GM", "GA", "GE", "GN", "BK", "SK", "PSE", "AGN", "CU", "CUL", "NEW", "YEAR",
-            "NP", "NYP", "QSO", "FER", "RR", "RRR", "VY", "HPY",
-        ];
         if !matches!(self.settings.exchange, Exchange::NewYearParty { .. })
             || !(matches!(self.stage, Stage::Name | Stage::Acknowledge)
                 || self.stage == Stage::RogerReport && self.received_report.is_some())
-            || row.text.contains('?')
         {
             return None;
         }
-        let peer = self.peer.as_deref()?;
-        let peer = base_call(peer);
-        let suffix = suffix(peer)?;
-        let first = words(&row.text).next()?;
-        let tagged = if let Some((sender, _)) = first.split_once('/') {
-            if ![suffix, peer, "OP"].contains(&sender) {
-                return None;
-            }
-            sender != "OP"
-        } else {
-            first == suffix || first == peer
-        };
         let near = (row.freq_hz - self.peer_frequency).abs() <= 10.0;
-        if !tagged && !near {
-            return None;
-        }
-        let mut names = row
-            .text
-            .split([' ', '/', '.', '-', '+'])
-            .enumerate()
-            .filter(|&(index, word)| {
-                word != peer && word != self.settings.call && !(index == 0 && word == suffix)
-            })
-            .map(|(_, word)| {
-                word.strip_suffix("73")
-                    .or_else(|| word.strip_suffix("88"))
-                    .unwrap_or(word)
-            })
-            .filter(|word| {
-                word.len() > 1
-                    && !FILLERS.contains(word)
-                    && !word.bytes().all(|b| b.is_ascii_digit())
-            });
-        let Some(name) = names.next() else {
-            // JA1KEN may well send KEN 73.
-            return (near && first == suffix).then_some(first);
-        };
-        // CQs, other callsigns and grids are not names; two words are ambiguous
-        // unless OP introduces them.
-        let is_name = |word: &str| word != "CQ" && word.bytes().all(|b| b.is_ascii_uppercase());
-        let next = names.next();
-        (is_name(name) && next.is_none_or(|word| first == "OP" && is_name(word))).then_some(name)
+        name_in(&row.text, self.peer.as_deref()?, self.settings.call, near)
     }
 
     /// The peer wants our name again: UR NAME ?, NAME PSE, ...
@@ -985,15 +981,47 @@ impl<'a> Sequencer<'a> {
         matches!(self.settings.exchange, Exchange::NewYearParty { .. })
             && self.stage == Stage::Name
             && (row.freq_hz - self.peer_frequency).abs() <= 10.0
-            && row.text.contains("NAME")
-            && ["?", "PSE", "AGN"]
+            && requests_name(&row.text)
+            && !self.for_someone_else(&row.text)
+    }
+
+    /// `OPQ UR NAME ?` starts with the suffix of the station being asked.
+    fn for_someone_else(&self, text: &str) -> bool {
+        let Some(first) = words(text).next() else {
+            return false;
+        };
+        let peer = self.peer.as_deref().unwrap_or_default();
+        ![
+            "UR", "PSE", "PASS", "NAME", "NAME?", "NM", "NM?", "AGN", "QRA?",
+        ]
+        .contains(&first)
+            && [self.settings.call, peer]
                 .iter()
-                .any(|word| row.text.contains(word))
+                .all(|call| first != base_call(call) && Some(first) != suffix(call))
+    }
+
+    /// The peer answers in the slot after ours. Decide on its first rows: the
+    /// final decode comes after our next slot has begun and would leave it empty.
+    fn wait_for_name(&mut self) {
+        self.plan = None;
+        self.name_wait = 1;
+    }
+
+    /// The peer went on to another station instead of sending its name.
+    fn peer_left(&self, text: &str) -> bool {
+        let mut words = words(text);
+        self.stage == Stage::Name
+            && self.own_name_sent
+            && words
+                .next()
+                .is_some_and(|to| to != "CQ" && to != self.settings.call)
+            && words.next() == self.peer.as_deref()
+            && words.next().is_some()
     }
 
     /// Send a message again if it already went out and the peer missed it.
     fn repair(&mut self, stage: Stage) {
-        let pending = self.stage == stage && self.plan.is_some();
+        let pending = self.stage == stage && self.plan.is_some() && !self.asking_name;
         if !pending && self.repairs < self.settings.max_repeats {
             self.repairs += 1;
             self.name_wait = 0;
@@ -1013,6 +1041,7 @@ impl<'a> Sequencer<'a> {
 
     fn advance(&mut self, stage: Stage) {
         self.stage = stage;
+        self.asking_name = false;
         self.repeats = 0;
         self.refresh_plan();
     }
@@ -1026,6 +1055,8 @@ impl<'a> Sequencer<'a> {
         self.peer_name = None;
         self.own_name_sent = false;
         self.name_wait = 0;
+        self.asking_name = false;
+        self.name_requests = 0;
         self.repairs = 0;
         self.recorded = false;
         self.repeats = 0;
@@ -1072,41 +1103,126 @@ impl<'a> Sequencer<'a> {
     }
 
     fn refresh_plan(&mut self) {
+        let text = if !self.active {
+            None
+        } else if self.asking_name {
+            self.name_request()
+        } else {
+            self.text_for(self.stage)
+        };
+        self.plan = text
+            .filter(|text| same_text(text))
+            .map(|text| Transmission {
+                text,
+                frequency_hz: self.settings.tx_frequency_hz,
+            });
+    }
+
+    fn name_request(&self) -> Option<String> {
+        let suffix = suffix(self.peer.as_deref()?)?;
+        Some(format!("{suffix} UR NM?"))
+            .filter(|text| same_text(text))
+            .or_else(|| Some("UR NM?".into()))
+    }
+
+    fn text_for(&self, stage: Stage) -> Option<String> {
         let s = &self.settings;
-        let calls = self.peer.as_deref().and_then(|peer| address(peer, s.call));
-        let text = match (self.active, self.stage, calls.as_deref()) {
-            (true, Stage::Calling, _) => cq_message(s, &self.options),
-            (true, Stage::Grid, Some(calls)) => format!("{calls} {}", &s.grid[..4]),
-            (true, Stage::Report, Some(calls)) => format!("{calls} {:+03}", self.sent_report),
-            (true, Stage::RogerReport, Some(calls)) => {
-                format!("{calls} R{:+03}", self.sent_report)
-            }
-            (true, Stage::Acknowledge, Some(calls)) => {
+        let calls = || address(self.peer.as_deref()?, s.call);
+        Some(match stage {
+            Stage::Calling => cq_message(s, &self.options),
+            Stage::Grid => format!("{} {}", calls()?, &s.grid[..4]),
+            Stage::Report => format!("{} {:+03}", calls()?, self.sent_report),
+            Stage::RogerReport => format!("{} R{:+03}", calls()?, self.sent_report),
+            Stage::Acknowledge => {
                 let ack = if self.options.send_rrr || !matches!(s.exchange, Exchange::Standard) {
                     "RRR"
                 } else {
                     "RR73"
                 };
-                format!("{calls} {ack}")
+                format!("{} {ack}", calls()?)
             }
-            (true, Stage::Final, Some(calls)) => format!("{calls} 73"),
-            (true, Stage::Name, _) => match s.exchange {
+            Stage::Final => format!("{} 73", calls()?),
+            Stage::Name => match s.exchange {
                 Exchange::NewYearParty { name } => {
                     let separator = if name.len() == 8 { "" } else { " " };
                     format!("OP {name}{separator}73")
                 }
-                Exchange::Standard => return,
+                Exchange::Standard => return None,
             },
-            _ => {
-                self.plan = None;
-                return;
-            }
-        };
-        self.plan = same_text(&text).then_some(Transmission {
-            text,
-            frequency_hz: s.tx_frequency_hz,
-        });
+        })
     }
+}
+
+/// The name of `peer` in a free-text message. Operators type these by hand:
+/// OP JIRO 73, XYZ/JIRO 73, XYZ JIRO 73, JIRO TU 73, OP JIRO HNY73, ...
+/// Without the peer's suffix or callsign in front, the message counts only if
+/// it is `near` the peer's frequency.
+pub fn name_in<'r>(text: &'r str, peer: &str, own: &str, near: bool) -> Option<&'r str> {
+    const GREETINGS: [&str; 13] = [
+        "HNY", "HPY", "NEW", "YEAR", "TU", "TNX", "TKS", "THX", "GL", "73", "R", "RR", "RRR",
+    ];
+    const FILLERS: [&str; 34] = [
+        "OP", "NAME", "MY", "IS", "DE", "UR", "TU", "TNX", "TKS", "THX", "FB", "GL", "HNY", "ES",
+        "GM", "GA", "GE", "GN", "BK", "SK", "PSE", "AGN", "CU", "CUL", "NEW", "YEAR", "NP", "NYP",
+        "QSO", "FER", "RR", "RRR", "VY", "HPY",
+    ];
+    if text.contains('?') || requests_name(text) {
+        return None;
+    }
+    // HNY XYZ/JIRO: a greeting may come first.
+    let mut text = text.trim_start();
+    while let Some((word, rest)) = text.split_once(' ')
+        && GREETINGS.contains(&word)
+    {
+        text = rest.trim_start();
+    }
+    let peer = base_call(peer);
+    let suffix = suffix(peer)?;
+    // JKL, 5JKL or JA5JKL.
+    let is_tag = |word: &str| word.ends_with(suffix) && peer.ends_with(word);
+    let first = words(text).next()?;
+    let tagged = if let Some((sender, _)) = first.split_once('/') {
+        if sender != "OP" && !is_tag(sender) {
+            return None;
+        }
+        sender != "OP"
+    } else {
+        is_tag(first)
+    };
+    if !tagged && !near {
+        return None;
+    }
+    let mut names = text
+        .split([' ', '/', '.', '-', '+'])
+        .enumerate()
+        .filter(|&(index, word)| word != peer && word != own && !(index == 0 && is_tag(word)))
+        .map(|(_, word)| {
+            word.strip_suffix("73")
+                .or_else(|| word.strip_suffix("88"))
+                .unwrap_or(word)
+        })
+        .filter(|word| {
+            word.len() > 1 && !FILLERS.contains(word) && !word.bytes().all(|b| b.is_ascii_digit())
+        });
+    let Some(name) = names.next() else {
+        // JA1KEN may well send KEN 73.
+        return (near && first == suffix).then_some(first);
+    };
+    // CQs, other callsigns and grids are not names; two words are ambiguous
+    // unless OP introduces them.
+    let is_name = |word: &str| word != "CQ" && word.bytes().all(|b| b.is_ascii_uppercase());
+    let next = names.next();
+    (is_name(name) && next.is_none_or(|word| first == "OP" && is_name(word))).then_some(name)
+}
+
+/// UR NAME ?, PASS UR NAME, NM?, NAME PSE, QRA?, ...
+fn requests_name(text: &str) -> bool {
+    let has = |wanted: &[&str]| {
+        text.split([' ', '?', '/', '.'])
+            .any(|word| wanted.contains(&word))
+    };
+    has(&["QRA"]) && text.contains('?')
+        || has(&["NAME", "NM"]) && (text.contains('?') || has(&["PSE", "AGN", "UR"]))
 }
 
 /// The callsign without the parts added for portable or foreign operation.

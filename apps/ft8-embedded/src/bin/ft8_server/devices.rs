@@ -1,6 +1,8 @@
-//! Audio devices and the Hamlib rigctld default protocol.
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+//! Audio devices and the radio during a transmission.
+use super::hamlib::{Link, MODE_PKTUSB, MODE_USB, Op, mode_name};
+use std::io;
+#[cfg(not(windows))]
+use std::io::{Read, Write};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -78,90 +80,20 @@ fn error(message: impl Into<String>) -> io::Error {
 }
 
 pub struct Rig {
-    address: SocketAddr,
+    link: Link,
     rx_restore: AtomicU64,
 }
 
-struct RigConnection(BufReader<TcpStream>);
-
-impl RigConnection {
-    fn command(&mut self, command: &str) -> io::Result<String> {
-        writeln!(self.0.get_mut(), "{command}")?;
-        self.line()
-    }
-
-    fn line(&mut self) -> io::Result<String> {
-        let mut line = String::new();
-        (&mut self.0).take(256).read_line(&mut line)?;
-        if !line.ends_with('\n') {
-            return Err(error("incomplete Hamlib response"));
-        }
-        let line = line.trim();
-        if line.starts_with("RPRT ") && line != "RPRT 0" {
-            return Err(error(format!("Hamlib: {line}")));
-        }
-        Ok(line.into())
-    }
-
-    fn set(&mut self, command: &str) -> io::Result<()> {
-        if self.command(command)? != "RPRT 0" {
-            return Err(error(format!(
-                "unexpected Hamlib acknowledgement for {command}"
-            )));
-        }
-        Ok(())
-    }
-
-    fn require_rx(&mut self) -> io::Result<()> {
-        if self.command("t")? == "0" {
-            Ok(())
-        } else {
-            Err(error("Hamlib did not confirm RX (PTT off)"))
-        }
-    }
-
-    fn ptt_off(&mut self) -> io::Result<()> {
-        self.set("T 0")?;
-        self.require_rx()?;
-        KEYED.store(false, Ordering::SeqCst);
-        Ok(())
-    }
-
-    /// Key the transmitter and read the state back before any audio starts.
-    fn ptt_on(&mut self, mode: u8) -> io::Result<()> {
-        KEYED.store(true, Ordering::SeqCst);
-        if stopping() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "server exiting"));
-        }
-        self.set(&format!("T {mode}"))?;
-        if !matches!(self.command("t")?.as_str(), "1" | "2" | "3") {
-            return Err(error("Hamlib did not confirm PTT"));
-        }
-        Ok(())
-    }
-}
-
 impl Rig {
-    pub fn new(address: SocketAddr) -> Self {
+    pub fn new(link: Link) -> Self {
         Self {
-            address,
+            link,
             rx_restore: AtomicU64::new(0),
         }
     }
 
-    fn connect(&self) -> io::Result<RigConnection> {
-        let timeout = Duration::from_secs(3);
-        let stream = TcpStream::connect_timeout(&self.address, timeout)?;
-        stream.set_read_timeout(Some(timeout))?;
-        stream.set_write_timeout(Some(timeout))?;
-        Ok(RigConnection(BufReader::new(stream)))
-    }
-
     pub fn frequency(&self) -> io::Result<u64> {
-        self.connect()?
-            .command("f")?
-            .parse()
-            .map_err(io::Error::other)
+        self.link.call(Op::Frequency)
     }
 
     pub fn set_frequency(&self, hz: u64) -> io::Result<()> {
@@ -169,17 +101,44 @@ impl Rig {
             return Err(error("invalid dial frequency in Hz"));
         }
         self.restore_rx()?;
-        let mut link = self.connect()?;
-        link.require_rx()?;
-        link.set(&format!("F {hz}"))
+        self.require_rx()?;
+        self.link.call(Op::SetFrequency(hz)).map(drop)
     }
 
     pub fn require_rx(&self) -> io::Result<()> {
-        self.connect()?.require_rx()
+        if self.link.call(Op::Ptt)? == 0 {
+            Ok(())
+        } else {
+            Err(error("the radio did not confirm RX (PTT off)"))
+        }
     }
 
     pub fn ptt_off(&self) -> io::Result<()> {
-        self.connect()?.ptt_off()
+        self.link.call(Op::SetPtt(0))?;
+        self.require_rx()?;
+        KEYED.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// The first attempt and two more.
+    fn ptt_off_surely(&self) -> io::Result<()> {
+        self.ptt_off()
+            .or_else(|_| self.ptt_off())
+            .or_else(|_| self.ptt_off())
+            .map_err(|e| error(format!("{PTT_FAULT}: {e}")))
+    }
+
+    /// Key the transmitter and read the state back before any audio starts.
+    fn ptt_on(&self, mode: u8) -> io::Result<()> {
+        KEYED.store(true, Ordering::SeqCst);
+        if stopping() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "server exiting"));
+        }
+        self.link.call(Op::SetPtt(mode))?;
+        if self.link.call(Op::Ptt)? == 0 {
+            return Err(error("the radio did not confirm PTT"));
+        }
+        Ok(())
     }
 
     #[cfg(windows)]
@@ -198,24 +157,22 @@ impl Rig {
         let mut playback = super::waveout::Playback::open(device)?;
         let _active = ActiveGuard::new();
         self.restore_rx()?;
-        let mut rig = self.connect()?;
-        rig.require_rx()?;
-        let mode = rig.command("m")?;
-        let _passband = rig.line()?;
-        if mode != "PKTUSB" {
+        self.require_rx()?;
+        let mode = self.link.call(Op::Mode)?;
+        if mode != MODE_PKTUSB {
             return Err(error(format!(
-                "Tune requires USB-D (PKTUSB); current mode is {mode}"
+                "Tune requires USB-D (PKTUSB); current mode is {}",
+                mode_name(mode)
             )));
         }
-        if rig.command("s")? != "0" {
+        if self.link.call(Op::Split)? != 0 {
             return Err(error("turn off hardware split before tuning"));
         }
-        let _tx_vfo = rig.line()?;
         let result = (|| {
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
-            rig.ptt_on(3)?;
+            self.ptt_on(3)?;
             if cancelled.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -223,31 +180,18 @@ impl Rig {
                 cancelled.load(Ordering::Acquire) || stopping()
             })
         })();
-        let off = rig
-            .ptt_off()
-            .or_else(|_| self.ptt_off())
-            .or_else(|_| self.ptt_off());
+        let off = self.ptt_off_surely();
         drop(playback);
-        off.map_err(|e| error(format!("{PTT_FAULT}: {e}")))?;
+        off?;
         result
     }
 
     pub fn restore_rx(&self) -> io::Result<()> {
-        if self.rx_restore.load(Ordering::Relaxed) != 0 {
-            self.restore_on(&mut self.connect()?)?;
-        }
-        Ok(())
-    }
-
-    fn restore_on(&self, link: &mut RigConnection) -> io::Result<()> {
         let hz = self.rx_restore.load(Ordering::Relaxed);
         if hz != 0 {
-            link.require_rx()?;
-            link.set(&format!("F {hz}"))?;
-            let confirmed = link
-                .command("f")?
-                .parse::<u64>()
-                .map_err(io::Error::other)?;
+            self.require_rx()?;
+            self.link.call(Op::SetFrequency(hz))?;
+            let confirmed = self.frequency()?;
             if confirmed != hz {
                 return Err(error(format!(
                     "RX DIAL RESTORE NOT CONFIRMED: expected {hz}, got {confirmed}"
@@ -290,39 +234,30 @@ impl Rig {
     ) -> io::Result<()> {
         let _active = ActiveGuard::new();
         self.restore_rx()?;
-        let mut link = self.connect()?;
-        link.require_rx()?;
+        self.require_rx()?;
         let result = (|| {
             if dial_offset != 0 || ptt_mode == 3 {
-                let mode = link.command("m")?;
-                let _passband = link.line()?;
-                if mode != "PKTUSB" && (ptt_mode == 3 || mode != "USB") {
+                let mode = self.link.call(Op::Mode)?;
+                if mode != MODE_PKTUSB && (ptt_mode == 3 || mode != MODE_USB) {
                     return Err(error(format!(
-                        "transmission requires USB-D (PKTUSB), or USB with ptt_mode=1; got {mode}"
+                        "transmission requires USB-D (PKTUSB), or USB with ptt_mode=1; got {}",
+                        mode_name(mode)
                     )));
                 }
-                let split = link.command("s")?;
-                let _tx_vfo = link.line()?;
-                if split != "0" {
+                if self.link.call(Op::Split)? != 0 {
                     return Err(error("turn off hardware split before transmitting"));
                 }
             }
             if dial_offset != 0 {
-                let rx = link
-                    .command("f")?
-                    .parse::<u64>()
-                    .map_err(io::Error::other)?;
+                let rx = self.frequency()?;
                 let tx = rx
                     .checked_add_signed(i64::from(dial_offset))
                     .filter(|hz| *hz > 0)
                     .ok_or_else(|| error("invalid temporary TX dial frequency"))?;
-                // Save before sending F: an acknowledgement can be lost after the rig changes.
+                // Save before tuning: an acknowledgement can be lost after the rig changes.
                 self.rx_restore.store(rx, Ordering::Relaxed);
-                link.set(&format!("F {tx}"))?;
-                let confirmed = link
-                    .command("f")?
-                    .parse::<u64>()
-                    .map_err(io::Error::other)?;
+                self.link.call(Op::SetFrequency(tx))?;
+                let confirmed = self.frequency()?;
                 if confirmed != tx {
                     return Err(error(format!(
                         "TX DIAL NOT CONFIRMED: expected {tx}, got {confirmed}"
@@ -343,7 +278,7 @@ impl Rig {
                     ));
                 }
             }
-            link.ptt_on(ptt_mode)?;
+            self.ptt_on(ptt_mode)?;
             let skip = match slot_guard {
                 Some((start_ms, _)) => {
                     let late = utc_ms()?.saturating_sub(start_ms);
@@ -359,13 +294,7 @@ impl Rig {
             }
             played
         })();
-        let unkeyed = link.ptt_off();
-        drop(link);
-        if unkeyed.is_err() {
-            self.ptt_off()
-                .or_else(|_| self.ptt_off())
-                .map_err(|e| error(format!("{PTT_FAULT}: {e}")))?;
-        }
+        self.ptt_off_surely()?;
         self.restore_rx()
             .or_else(|_| self.restore_rx())
             .map_err(|e| error(format!("RX DIAL RESTORE FAILED: {e}")))?;
@@ -627,7 +556,7 @@ fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use crate::hamlib::Radio;
     use std::sync::{Arc, Mutex, MutexGuard};
 
     // KEYED is process-wide, so these tests run one at a time.
@@ -635,61 +564,48 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
-        log: Vec<String>,
+        log: Vec<Op>,
         ptt: u8,
         dial: u64,
-        mode: &'static str,
-        /// Drop the connection instead of answering this many `T 0` commands.
+        mode: u64,
+        /// Fail instead of executing this many PTT releases.
         lose_unkey: u32,
+    }
+
+    struct Shared(Arc<Mutex<Fake>>);
+
+    impl Radio for Shared {
+        fn run(&mut self, op: Op) -> io::Result<u64> {
+            let mut fake = self.0.lock().unwrap();
+            fake.log.push(op);
+            match op {
+                Op::SetPtt(0) if fake.lose_unkey > 0 => {
+                    fake.lose_unkey -= 1;
+                    return Err(error("no answer"));
+                }
+                Op::SetPtt(ptt) => fake.ptt = ptt,
+                Op::SetFrequency(hz) => fake.dial = hz,
+                Op::Ptt => return Ok(fake.ptt.into()),
+                Op::Frequency => return Ok(fake.dial),
+                Op::Mode => return Ok(fake.mode),
+                Op::Split => {}
+            }
+            Ok(0)
+        }
     }
 
     fn rig(fake: Fake) -> (Rig, Arc<Mutex<Fake>>, MutexGuard<'static, ()>) {
         let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let rig = Rig::new(listener.local_addr().unwrap());
         let fake = Arc::new(Mutex::new(fake));
         let shared = Arc::clone(&fake);
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let mut stream = BufReader::new(stream.unwrap());
-                let mut line = String::new();
-                while stream.read_line(&mut line).is_ok_and(|n| n > 0) {
-                    let command = line.trim().to_owned();
-                    line.clear();
-                    let mut fake = shared.lock().unwrap();
-                    fake.log.push(command.clone());
-                    let reply = match command.split_once(' ') {
-                        Some(("T", "0")) if fake.lose_unkey > 0 => {
-                            fake.lose_unkey -= 1;
-                            break;
-                        }
-                        Some(("T", ptt)) => {
-                            fake.ptt = ptt.parse().unwrap();
-                            "RPRT 0".into()
-                        }
-                        Some(("F", hz)) => {
-                            fake.dial = hz.parse().unwrap();
-                            "RPRT 0".into()
-                        }
-                        _ => match command.as_str() {
-                            "t" => fake.ptt.to_string(),
-                            "f" => fake.dial.to_string(),
-                            "m" => format!("{}\n3000", fake.mode),
-                            "s" => "0\nVFOA".into(),
-                            _ => "RPRT -1".into(),
-                        },
-                    };
-                    writeln!(stream.get_mut(), "{reply}").unwrap();
-                }
-            }
-        });
-        (rig, fake, serial)
+        let link = Link::new(move || Shared(shared), Duration::from_secs(3));
+        (Rig::new(link), fake, serial)
     }
 
     fn radio() -> Fake {
         Fake {
             dial: 14_074_000,
-            mode: "PKTUSB",
+            mode: MODE_PKTUSB,
             ..Fake::default()
         }
     }
@@ -721,9 +637,16 @@ mod tests {
         let set: Vec<_> = fake
             .log
             .iter()
-            .filter(|line| line.starts_with(['T', 'F']))
+            .filter(|op| matches!(op, Op::SetPtt(_) | Op::SetFrequency(_)))
+            .copied()
             .collect();
-        assert_eq!(set, ["F 14074350", "T 3", "T 0", "F 14074000"]);
+        let expected = [
+            Op::SetFrequency(14_074_350),
+            Op::SetPtt(3),
+            Op::SetPtt(0),
+            Op::SetFrequency(14_074_000),
+        ];
+        assert_eq!(set, expected);
     }
 
     #[test]
@@ -743,9 +666,9 @@ mod tests {
     #[test]
     fn late_disarmed_or_wrong_mode_never_keys() {
         for (late_ms, is_armed, mode, kind) in [
-            (1500, true, "PKTUSB", io::ErrorKind::WouldBlock),
-            (0, false, "PKTUSB", io::ErrorKind::Interrupted),
-            (0, true, "USB", io::ErrorKind::Other),
+            (1500, true, MODE_PKTUSB, io::ErrorKind::WouldBlock),
+            (0, false, MODE_PKTUSB, io::ErrorKind::Interrupted),
+            (0, true, MODE_USB, io::ErrorKind::Other),
         ] {
             let (rig, fake, _serial) = rig(Fake { mode, ..radio() });
             let armed = AtomicBool::new(is_armed);
@@ -755,7 +678,7 @@ mod tests {
             });
             assert_eq!(result.unwrap_err().kind(), kind);
             assert_receiving(&fake);
-            assert!(!fake.lock().unwrap().log.contains(&"T 3".to_owned()));
+            assert!(!fake.lock().unwrap().log.contains(&Op::SetPtt(3)));
         }
     }
 
