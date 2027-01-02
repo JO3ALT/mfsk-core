@@ -1,0 +1,46 @@
+# dxcc_entities.tsv に足す例外。UTF-8、タブ区切りで「対象 / 種類 / 表示する名前」。GUIを開き直すと反映される。
+# =    コールサイン全体が一致する局
+# *    この文字で始まる局。dxcc_entities.tsv より優先し、長く一致した方を使う
+# name dxcc_entities.tsv の名前（大文字）の代わりに表示する名前
+8J1RL	=	Antarctica
+JD1	*	Ogasawara
+4U1U	*	UN HQ
+8J	*	Japan
+8K	*	Japan
+8L	*	Japan
+8M	*	Japan
+8N	*	Japan
+DS	*	South Korea
+DT	*	South Korea
+D7	*	South Korea
+D8	*	South Korea
+D9	*	South Korea
+6K	*	South Korea
+6L	*	South Korea
+6M	*	South Korea
+6N	*	South Korea
+7A	*	Indonesia
+7B	*	Indonesia
+7C	*	Indonesia
+7D	*	Indonesia
+7E	*	Indonesia
+7F	*	Indonesia
+7G	*	Indonesia
+7H	*	Indonesia
+7I	*	Indonesia
+8A	*	Indonesia
+8B	*	Indonesia
+8C	*	Indonesia
+8D	*	Indonesia
+8E	*	Indonesia
+8F	*	Indonesia
+8G	*	Indonesia
+8H	*	Indonesia
+8I	*	Indonesia
+UNITED STATES OF AMERICA	name	USA
+DEMOCRATIC PEOPLE S REPUBLIC OF KOREA	name	North Korea
+INTERNATIONAL TELECOMMUNICATION UNION HEADQUARTERS	name	ITU HQ
+UNITED NATIONS HEADQUARTERS	name	UN HQ
+SOVEREIGN MILITARY ORDER OF MALTA	name	Order of Malta
+SOVEREIGN BASE AREAS OF AKROTIRI AND DHEKELIA	name	UK Bases on Cyprus
+DEMOCRATIC REPUBLIC OF THE CONGO	name	DR Congo

@@ -11,13 +11,21 @@ type
 
   TDxccHighlights = class
   private
-    Prefixes: TStringList;
-    function PrefixStatus(const Call: string; MinLength: Integer = 1): TDxccPrefixStatus;
+    { Prefixes holds a TDxccPrefixStatus, EntityPrefixes a place in Entities. }
+    Prefixes, EntityPrefixes, Entities: TStringList;
+    { CALL=name for single stations, and NAME=shown name. }
+    ExactCalls, ShownNames: TStringList;
+    procedure LoadExceptions(const Path: string);
+    procedure LoadEntities(const ReferencePath: string);
+    function PrefixValue(List: TStringList; const Call: string; MinLength: Integer = 1): PtrInt;
+    function StationValue(List: TStringList; const Call: string): PtrInt;
     function StationStatus(const Call: string): TDxccPrefixStatus;
   public
     constructor Create(const ReferencePath, WorkedPath: string);
     destructor Destroy; override;
     function Classify(const MessageText, OwnCall: string): TDxccMark;
+    { The name of the station's DXCC entity, or '' if it is not known. }
+    function Entity(const Call: string): string;
   end;
 
 implementation
@@ -71,6 +79,15 @@ begin
   Prefixes := TStringList.Create;
   Prefixes.Sorted := True;
   Prefixes.CaseSensitive := True;
+  Entities := TStringList.Create;
+  EntityPrefixes := TStringList.Create;
+  EntityPrefixes.Sorted := True;
+  EntityPrefixes.CaseSensitive := True;
+  ExactCalls := TStringList.Create;
+  ShownNames := TStringList.Create;
+  Entities.Add('');
+  LoadExceptions(ExtractFilePath(ReferencePath) + 'dxcc_exceptions.tsv');
+  LoadEntities(ReferencePath);
   if not (FileExists(ReferencePath) and FileExists(WorkedPath)) then Exit;
   Reference := TStringList.Create;
   Worked := TStringList.Create;
@@ -141,38 +158,154 @@ end;
 destructor TDxccHighlights.Destroy;
 begin
   Prefixes.Free;
+  EntityPrefixes.Free;
+  Entities.Free;
+  ExactCalls.Free;
+  ShownNames.Free;
   inherited Destroy;
 end;
 
-function TDxccHighlights.PrefixStatus(const Call: string;
-  MinLength: Integer): TDxccPrefixStatus;
+function TDxccHighlights.PrefixValue(List: TStringList; const Call: string;
+  MinLength: Integer): PtrInt;
 var N, Index: Integer;
 begin
   for N := Length(Call) downto MinLength do
   begin
-    Index := Prefixes.IndexOf(Copy(Call, 1, N));
-    if Index >= 0 then Exit(TDxccPrefixStatus(PtrInt(Prefixes.Objects[Index])));
+    Index := List.IndexOf(Copy(Call, 1, N));
+    if Index >= 0 then Exit(PtrInt(List.Objects[Index]));
   end;
-  Result := psUnknown;
+  Result := 0;
+end;
+
+{ Capitals are hard to read. }
+function ShownName(const Name: string): string;
+var Word: string;
+begin
+  Result := '';
+  for Word in Name.Split([' ']) do
+  begin
+    if Result <> '' then Result := Result + ' ';
+    if (Result <> '') and ((Word = 'OF') or (Word = 'AND') or (Word = 'THE')) then
+      Result := Result + LowerCase(Word)
+    else Result := Result + Copy(Word, 1, 1) + LowerCase(Copy(Word, 2, MaxInt));
+  end;
+end;
+
+{ Lines hold what it applies to, the kind and the name to show. The prefixes go in
+  first, and the reference list does not replace them. }
+procedure TDxccHighlights.LoadExceptions(const Path: string);
+var Lines: TStringList; Line, Key, Shown: string; Fields: TStringArray;
+begin
+  if not FileExists(Path) then Exit;
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Path);
+    for Line in Lines do
+    begin
+      Fields := Line.Split([#9]);
+      if (Length(Fields) <> 3) or (Copy(Line, 1, 1) = '#') then Continue;
+      Key := UpperCase(Trim(Fields[0]));
+      Shown := Trim(Fields[2]);
+      if (Key = '') or (Shown = '') then Continue;
+      case LowerCase(Trim(Fields[1])) of
+        '=': ExactCalls.Values[Key] := Shown;
+        'name': ShownNames.Values[Key] := Shown;
+        '*':
+          if EntityPrefixes.IndexOf(Key) < 0 then
+          begin
+            Entities.Add(Shown);
+            EntityPrefixes.AddObject(Key, TObject(PtrInt(Entities.Count - 1)));
+          end;
+      end;
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+procedure TDxccHighlights.LoadEntities(const ReferencePath: string);
+var Lines: TStringList; Line, Prefix, Name: string; Fields: TStringArray;
+begin
+  if not FileExists(ReferencePath) then Exit;
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(ReferencePath);
+    for Line in Lines do
+    begin
+      Fields := Line.Split([#9]);
+      if (Length(Fields) <> 3) or (Copy(Line, 1, 1) = '#') then Continue;
+      Name := Fields[1].Split(['|'])[0];
+      if ShownNames.IndexOfName(Name) >= 0 then Entities.Add(ShownNames.Values[Name])
+      else Entities.Add(ShownName(Name));
+      for Prefix in Fields[2].Split([',']) do
+      begin
+        if Trim(Prefix) = '' then Continue;
+        { Where entities share a prefix, such as LU, the first one is the mainland. }
+        if EntityPrefixes.IndexOf(Trim(Prefix)) < 0 then
+          EntityPrefixes.AddObject(Trim(Prefix), TObject(PtrInt(Entities.Count - 1)));
+      end;
+    end;
+  finally
+    Lines.Free;
+  end;
 end;
 
 function TDxccHighlights.StationStatus(const Call: string): TDxccPrefixStatus;
+begin
+  Result := TDxccPrefixStatus(StationValue(Prefixes, Call));
+end;
+
+{ The digit decides in Russia, whose prefixes are the same in Europe and Asia. }
+function RussianEntity(const Call: string): string;
+var I: Integer;
+begin
+  Result := '';
+  if (Call = '') or not ((Call[1] = 'R') or (Call[1] = 'U') and (Length(Call) > 1)
+    and (Call[2] in ['A'..'I'])) then Exit;
+  for I := 2 to Length(Call) do
+    if Call[I] in ['0'..'9'] then
+    begin
+      if Call[I] in ['0', '8', '9'] then Exit('Asiatic Russia');
+      if (Call[I] = '2') and (I < Length(Call)) and (Call[I + 1] in ['F', 'K']) then
+        Exit('Kaliningrad');
+      Exit('European Russia');
+    end;
+end;
+
+function TDxccHighlights.Entity(const Call: string): string;
+begin
+  Result := ExactCalls.Values[Call];
+  if Result <> '' then Exit;
+  Result := RussianEntity(Call);
+  if Result <> '' then Exit;
+  { MM0 and 2M0 are in Scotland as GM0 is, and so on; 2E0 is England. }
+  if (Length(Call) > 2) and (Call[1] in ['M', '2']) and (Call[2] in ['A'..'Z']) then
+    Exit(Entity('G' + Copy(Call, 2, MaxInt)));
+  Result := Entities[StationValue(EntityPrefixes, Call)];
+  { Only KG4 with two letters is at the base. }
+  if (Copy(Call, 1, 3) = 'KG4') and (Length(Call.Split(['/'])[0]) <> 5) then
+    Result := Entities[PrefixValue(EntityPrefixes, 'K')];
+end;
+
+function TDxccHighlights.StationValue(List: TStringList; const Call: string): PtrInt;
 var
   Base, Tail, First: string;
   Slash, LastSlash, Digit, Area: Integer;
 begin
   Slash := Pos('/', Call);
-  if Slash = 0 then Exit(PrefixStatus(Call));
-  Result := PrefixStatus(Call, Slash + 1);
-  if Result <> psUnknown then Exit;
+  if Slash = 0 then Exit(PrefixValue(List, Call));
+  Result := PrefixValue(List, Call, Slash + 1);
+  if Result <> 0 then Exit;
 
   Base := Call;
   repeat
     LastSlash := LastDelimiter('/', Base);
-    if LastSlash = 0 then Exit(PrefixStatus(Base));
+    if LastSlash = 0 then Exit(PrefixValue(List, Base));
     Tail := Copy(Base, LastSlash + 1, MaxInt);
     Base := Copy(Base, 1, LastSlash - 1);
-    if (Tail = 'MM') or (Tail = 'AM') then Exit(psUnknown);
+    { JA1ABC/01 is a number of the operator, not an area. }
+    if (Length(Tail) > 1) and TryStrToInt(Tail, Area) then Tail := 'P';
+    if (Tail = 'MM') or (Tail = 'AM') then Exit(0);
   until (Tail <> 'P') and (Tail <> 'M') and (Tail <> 'QRP') and (Tail <> 'QRPP');
 
   if (Length(Tail) = 1) and TryStrToInt(Tail, Area) then
@@ -183,15 +316,15 @@ begin
         Base[Digit] := Tail[1];
         Break;
       end;
-    Exit(PrefixStatus(Base));
+    Exit(PrefixValue(List, Base));
   end;
   First := Copy(Base, 1, Pos('/', Base + '/') - 1);
   // In PREFIX/CALL, the trailing component is the complete home call.
   // Otherwise prefer the location after the slash, even if it is call-shaped.
   if not LooksLikeCall(Tail) or (Tail[Length(Tail)] in ['0'..'9'])
       or (LooksLikeCall(First) and not (First[Length(First)] in ['0'..'9'])) then
-    Exit(PrefixStatus(Tail));
-  Result := PrefixStatus(First);
+    Exit(PrefixValue(List, Tail));
+  Result := PrefixValue(List, First);
 end;
 
 function TDxccHighlights.Classify(const MessageText, OwnCall: string): TDxccMark;

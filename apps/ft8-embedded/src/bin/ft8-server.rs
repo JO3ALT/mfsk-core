@@ -23,6 +23,8 @@ mod wavein;
 #[cfg(windows)]
 #[path = "ft8_server/waveout.rs"]
 mod waveout;
+#[path = "ft8_server/worked.rs"]
+mod worked;
 use ft8_embedded::sequence::{
     AutoSeq, Contact, Exchange, QsoOptions, Sequencer, Settings, Transmission,
 };
@@ -358,6 +360,9 @@ struct Server<'a> {
     live_pcm_id: u64,
     own_name: Option<&'a str>,
     log: logbook::Logbook,
+    worked: worked::Worked,
+    /// The band of the dial when it was last read.
+    band: Option<&'static str>,
     grid: &'a str,
     /// Peer and UTC start in seconds of the first completed transmission to it.
     qso_start: Option<(String, u64)>,
@@ -393,6 +398,10 @@ struct Server<'a> {
     plan_revision: u64,
     latest_pcm: Option<Vec<i16>>,
     latest_tx: Option<(u64, Transmission)>,
+    /// The transmission on the air, or the last one.
+    started_tx: Option<(u64, Transmission)>,
+    /// The slot of the last transmission that was cut off or not sent at all.
+    failed_tx: Option<u64>,
     automatic_error: String,
 }
 
@@ -510,6 +519,10 @@ impl Server<'_> {
         if let Some(slot) = slot {
             self.scheduler.received(slot);
             self.offer_timed_caller(slot, rows);
+        }
+        if let Ok(now) = devices::utc_ms() {
+            let calls = self.worked.today((now / 1000) as i64, self.band);
+            self.sequence.set_worked_today(calls);
         }
         let new_peer = self.sequence.progress().peer_call.is_none();
         let peer_hz = self.sequence.peer_frequency_hz();
@@ -751,6 +764,7 @@ impl Server<'_> {
                 }
             }
             Err(error) => {
+                self.failed_tx = Some(slot);
                 let message = error.to_string();
                 eprintln!("TX slot {slot}: {message}");
                 self.ptt_fault |= message.starts_with(devices::PTT_FAULT);
@@ -816,6 +830,13 @@ impl Server<'_> {
                 self.activity
             }
         )?;
+        if let Some((slot, plan)) = &self.started_tx {
+            let hz = plan.frequency_hz;
+            writeln!(out, "TX_START\t{slot}\t{hz:.2}\t{}", plan.text)?;
+        }
+        if let Some(slot) = self.failed_tx {
+            writeln!(out, "TX_FAILED\t{slot}")?;
+        }
         if let Some((slot, plan)) = &self.latest_tx {
             writeln!(
                 out,
@@ -932,6 +953,9 @@ impl Server<'_> {
                 contact.call, contact.sent_report, contact.received_report
             );
             self.exchange_log.write("QSO", [line.as_str()]);
+            self.band = frequency_hz.and_then(logbook::band).or(self.band);
+            self.worked
+                .add(end as i64, &contact.call, self.band.unwrap_or(""));
             self.log.add(&logbook::Entry {
                 call: &contact.call,
                 sent_report: contact.sent_report,
@@ -1179,6 +1203,7 @@ impl Server<'_> {
                     _ => return Err(invalid("transmit parity must be even or odd")),
                 };
                 self.set_tx_parity(parity);
+                self.sequence.forget_callers();
                 self.rows(out)?;
             }
             "SET_INPUT_LEVEL" | "SET_OUTPUT_LEVEL" | "SET_TUNE_POWER" => {
@@ -1288,9 +1313,12 @@ impl Server<'_> {
                             "dial readback was {hz} Hz, expected {requested} Hz"
                         )));
                     }
+                    self.band = logbook::band(hz);
                     return writeln!(out, "OK RIG_FREQ\nFREQ\t{hz}");
                 }
-                writeln!(out, "OK RIG_FREQ\nFREQ\t{}", self.rig()?.frequency()?)?;
+                let hz = self.rig()?.frequency()?;
+                self.band = logbook::band(hz);
+                writeln!(out, "OK RIG_FREQ\nFREQ\t{hz}")?;
             }
             "RIG_RX" | "STOP" => {
                 self.disarm();
@@ -1392,6 +1420,8 @@ impl Server<'_> {
                 self.latest = None;
                 self.latest_pcm = None;
                 self.latest_tx = None;
+                self.started_tx = None;
+                self.failed_tx = None;
                 self.sequence.stop();
                 writeln!(out, "OK RESET")?;
                 self.automation(out)?;
@@ -1821,6 +1851,11 @@ fn main() -> io::Result<()> {
             .map_err(io::Error::other)?
             .as_nanos(),
         auto_seq,
+        worked: worked::Worked::load(
+            Path::new(get("log").unwrap_or("qso.csv")),
+            (devices::utc_ms()? / 1000) as i64,
+        ),
+        band: None,
         exchange_log: exchange_log::ExchangeLog::new(
             Path::new(get("log").unwrap_or("qso.csv"))
                 .parent()
@@ -1840,6 +1875,8 @@ fn main() -> io::Result<()> {
         plan_revision: 0,
         latest_pcm: None,
         latest_tx: None,
+        started_tx: None,
+        failed_tx: None,
         automatic_error: startup_error,
     });
     #[cfg(windows)]

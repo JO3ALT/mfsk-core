@@ -122,6 +122,9 @@ fn run_worker(
                 _ => None,
             };
             if let Some(job) = &job {
+                if let Job::Transmit { slot, plan, .. } = job {
+                    state.started_tx = Some((*slot, plan.clone()));
+                }
                 state.activity = match job {
                     Job::Receive { .. } => "RX",
                     Job::Transmit { .. } => "TX",

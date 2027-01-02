@@ -148,6 +148,8 @@ PCM の `<hex>` は、8 kHz・モノラル・符号付き16ビット・リトル
 | `SEQ_CALLS` | 自局、相手（いなければ `-`）、CQ に応答中なら `1` |
 | `AUTO_RUN` | 受信許可、送信許可、動作（`IDLE` / `RX` / `TX` / `TX TEST` / `TUNE` / `TUNE TEST`） |
 | `TX_PARITY` | `any` / `even` / `odd` |
+| `TX_START` | 送信中、または直前の送信の UTC スロット、周波数、文。送信を始めた時点で出る |
+| `TX_FAILED` | 途中で止めた、または送れなかった最後の UTC スロット |
 | `TX_DONE` | 最後に送った UTC スロット、周波数、文 |
 | `RX_UTC_SLOT` | 最新の受信結果の UTC スロット |
 | `LEVELS` | Input と Output（%） |

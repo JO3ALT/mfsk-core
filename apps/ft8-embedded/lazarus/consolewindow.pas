@@ -67,6 +67,8 @@ type
     Worked: TObject;
     WorkedBand: string;
     WorkedChecked: QWord;
+    { Callsigns with their entity, and those still to be looked up. }
+    KnownEntities, UnknownEntities: TStringList;
     { The line of this slot that the server took for the name sent to us. }
     NameText: string;
     StepTexts: TStringList;
@@ -75,6 +77,8 @@ type
     Monitoring, Armed, TxTest, Transmitting, DemoMonitor, DemoArmed: Boolean;
     Tuning, TuneRf, LevelsReady, UpdatingLevels: Boolean;
     TxParity: string;
+    { Where the last transmission is shown, until it is known to have failed. }
+    LastTxRow: Integer;
     PollActive, InitialDialPending: Boolean;
     LastTxSlot, LastWaterfallSlot, DisplayedRxSlot, LastFinalRxSlot, DemoSent: string;
     RxSelections: TStringList;
@@ -97,9 +101,12 @@ type
     TxHz: Double;
     procedure UpdateTxRf;
     procedure CheckWorked(Sender: TObject; var Done: Boolean);
+    procedure FindEntities(Sender: TObject; var Done: Boolean);
     procedure SaveState;
     procedure RestoreState;
-    procedure AppendSequence(const Direction, SNR, Frequency, MessageText: string);
+    { Slot is the UTC slot number, or 0 if it is not known. }
+    procedure AppendSequence(const Direction, SNR, Frequency, MessageText: string;
+      Slot: Int64 = 0);
     procedure ClearSequence;
     procedure ClearReceived;
     procedure RemovePreview;
@@ -126,12 +133,15 @@ var
   DemoMode: Boolean = False;
 
 implementation
-uses LazFileUtils, WorkedLog, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
+uses LazFileUtils, DateUtils, WorkedLog, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
   {$IFDEF UNIX}, BaseUnix{$ELSE}, WinSock2{$ENDIF};
 
 const
+  { Where the entity starts in a received row, after the longest usual message. }
+  EntityLeft = 335;
   ClickMark = 1;
   NameMark = 2;
+  FailMark = 3;
 
 type
   TBandPreset = record
@@ -192,6 +202,13 @@ begin
   Waterfall.OnMouseDown := @WaterfallMouseDown;
   Waterfall.PopupParent := Self;
   PendingPcm := TStringList.Create;
+  KnownEntities := TStringList.Create;
+  KnownEntities.Sorted := True;
+  KnownEntities.CaseSensitive := True;
+  UnknownEntities := TStringList.Create;
+  UnknownEntities.Sorted := True;
+  UnknownEntities.Duplicates := dupIgnore;
+  Application.AddOnIdleHandler(@FindEntities, False);
   if not DemoMode and (ServerConfig <> '') then
   begin
     Worked := TWorkedLog.Create(ExpandFileName(CreateAbsolutePath(ServerConfig,
@@ -305,7 +322,8 @@ procedure TFt8Console.ShowResponse(Lines: TStrings);
 var Fields: TStringList; I, Offset, VisibleRows: Integer; Target, WatchHz, Frequency: Double;
   SelectionKey: string;
   SlotId, Activity, AutoError, Mode, Stage, Ack, Repeats: string;
-  AppendRx, EarlyRx: Boolean;
+  AppendRx, EarlyRx, TxStarts: Boolean;
+  RxUtcSlot: string;
   NumberFormat: TFormatSettings;
 begin
   if Lines[0] = 'OK RIG_FREQ' then
@@ -330,6 +348,8 @@ begin
     TxText := '';
     WatchHz := -1;
     NameText := '';
+    TxStarts := False;
+    RxUtcSlot := '';
     SlotId := '';
     Activity := '';
     AutoError := '';
@@ -345,6 +365,8 @@ begin
         NameText := Copy(Lines[I], 11, MaxInt)
       else if Copy(Lines[I], 1, 9) = 'WATCH_HZ' + #9 then
         WatchHz := StrToFloatDef(Copy(Lines[I], 10, MaxInt), -1, NumberFormat)
+      else if Copy(Lines[I], 1, 12) = 'RX_UTC_SLOT' + #9 then
+        RxUtcSlot := Copy(Lines[I], 13, MaxInt)
       else if Copy(Lines[I], 1, 8) = 'RX_SLOT' + #9 then
         SlotId := Copy(Lines[I], 9, MaxInt)
       else if Copy(Lines[I], 1, 5) = 'DIAL' + #9 then
@@ -475,13 +497,37 @@ begin
       end
       else if Copy(Lines[I], 1, 11) = 'AUTO_ERROR' + #9 then
         AutoError := Copy(Lines[I], 12, MaxInt)
-      else if Copy(Lines[I], 1, 8) = 'TX_DONE' + #9 then
+      else if Copy(Lines[I], 1, 9) = 'TX_START' + #9 then
       begin
+        TxStarts := True;
         Fields.DelimitedText := Lines[I];
         if (Fields.Count = 4) and (Fields[1] <> LastTxSlot) then
         begin
-          if TxTest then AppendSequence('TEST', '', Fields[2], Fields[3])
-          else AppendSequence('TX', '', Fields[2], Fields[3]);
+          if TxTest then AppendSequence('TEST', '', Fields[2], Fields[3], StrToInt64Def(Fields[1], 0))
+          else AppendSequence('TX', '', Fields[2], Fields[3], StrToInt64Def(Fields[1], 0));
+          LastTxSlot := Fields[1];
+          LastTxRow := SequenceGrid.RowCount - 1;
+        end;
+      end
+      else if Copy(Lines[I], 1, 10) = 'TX_FAILED' + #9 then
+      begin
+        if (Copy(Lines[I], 11, MaxInt) = LastTxSlot) and (LastTxRow > 0)
+          and (LastTxRow < SequenceGrid.RowCount) then
+        begin
+          SequenceGrid.Objects[0, LastTxRow] := TObject(PtrUInt(FailMark));
+          SequenceGrid.Cells[4, LastTxRow] := SequenceGrid.Cells[4, LastTxRow] + '  (halted)';
+          LastTxRow := 0;
+          SequenceGrid.Invalidate;
+        end;
+      end
+      else if Copy(Lines[I], 1, 8) = 'TX_DONE' + #9 then
+      begin
+        Fields.DelimitedText := Lines[I];
+        { Only for a server that does not report the start: this may be the one before. }
+        if (Fields.Count = 4) and (Fields[1] <> LastTxSlot) and not TxStarts then
+        begin
+          if TxTest then AppendSequence('TEST', '', Fields[2], Fields[3], StrToInt64Def(Fields[1], 0))
+          else AppendSequence('TX', '', Fields[2], Fields[3], StrToInt64Def(Fields[1], 0));
           LastTxSlot := Fields[1];
         end;
       end
@@ -522,10 +568,13 @@ begin
         DisplayedRxSlot := SlotId;
       end;
       if not EarlyRx then LastFinalRxSlot := SlotId;
-      if not EarlyRx and (SlotId <> SequenceSlot) then
+      { The early and the final rows of a slot are shown once each. }
+      if EarlyRx then RxUtcSlot := Copy(SlotId, 7, MaxInt);
+      if RxUtcSlot = '' then RxUtcSlot := SlotId;
+      if RxUtcSlot <> SequenceSlot then
       begin
         SeenSequenceRows.Clear;
-        SequenceSlot := SlotId;
+        SequenceSlot := RxUtcSlot;
       end;
       for I := 1 to Lines.Count - 2 do
         if Copy(Lines[I], 1, 3) = 'RX' + #9 then
@@ -540,11 +589,11 @@ begin
             RxList.Items.Add(Format('%5s dB  %7s Hz  %s', [Fields[2], Fields[3], Fields[4]]));
           end;
           Frequency := StrToFloatDef(Fields[3], -1000, NumberFormat);
-          if not EarlyRx and (Target > 0) and (Abs(Frequency - Target) <= 50)
-              and (SeenSequenceRows.IndexOf(Fields[1]) < 0) then
+          if (Target > 0) and (Abs(Frequency - Target) <= 50)
+              and (SeenSequenceRows.IndexOf(Fields[4]) < 0) then
           begin
-            AppendSequence('RX', Fields[2], Fields[3], Fields[4]);
-            SeenSequenceRows.Add(Fields[1]);
+            AppendSequence('RX', Fields[2], Fields[3], Fields[4], StrToInt64Def(RxUtcSlot, 0));
+            SeenSequenceRows.Add(Fields[4]);
           end;
         end;
       if AppendRx then
@@ -583,7 +632,7 @@ var
     begin
       Current := Row;
       ProgressGrid.Cells[0, Row] := '> ' + IntToStr(Row);
-      if TxText <> '' then Text := TxText;
+      if (StepTexts.Values[Code] = '') and (TxText <> '') then Text := TxText;
     end;
     ProgressGrid.Cells[1, Row] := Text;
   end;
@@ -614,29 +663,38 @@ begin
   SequenceGrid.RowCount := 2;
   for Column := 0 to 4 do SequenceGrid.Cells[Column, 1] := '';
   SequenceGrid.Objects[0, 1] := nil;
+  SequenceGrid.Objects[1, 1] := nil;
   SequenceSlot := '';
   LastWaterfallSlot := '';
   LastTxSlot := '';
+  LastTxRow := 0;
   SeenSequenceRows.Clear;
 end;
 
-procedure TFt8Console.AppendSequence(const Direction, SNR, Frequency, MessageText: string);
-const MaxRows = 2048;
+procedure TFt8Console.AppendSequence(const Direction, SNR, Frequency, MessageText: string;
+  Slot: Int64);
+const MaxRows = 2048; FirstRealSlot = 100000000;
 var Row: Integer;
 begin
   if (SequenceGrid.RowCount = 2) and (SequenceGrid.Cells[0, 1] = '') then Row := 1
-  else if SequenceGrid.RowCount >= MaxRows + 1 then
-  begin
-    SequenceGrid.DeleteRow(1);
-    SequenceGrid.RowCount := MaxRows + 1;
-    Row := MaxRows;
-  end
   else
   begin
+    if SequenceGrid.RowCount >= MaxRows + 1 then
+    begin
+      SequenceGrid.DeleteRow(1);
+      Dec(LastTxRow);
+    end;
+    { What the final decode adds belongs before our transmission that has
+      started since. }
     Row := SequenceGrid.RowCount;
-    SequenceGrid.RowCount := Row + 1;
+    if Slot > 0 then
+      while (Row > 1) and (Int64(PtrInt(SequenceGrid.Objects[1, Row - 1])) > Slot) do Dec(Row);
+    SequenceGrid.InsertColRow(False, Row);
+    if LastTxRow >= Row then Inc(LastTxRow);
   end;
-  SequenceGrid.Cells[0, Row] := FormatDateTime('hh:nn:ss', Now);
+  SequenceGrid.Objects[1, Row] := TObject(PtrInt(Slot));
+  if Slot < FirstRealSlot then SequenceGrid.Cells[0, Row] := FormatDateTime('hh:nn:ss', Now)
+  else SequenceGrid.Cells[0, Row] := FormatDateTime('hh:nn:ss', UnixToDateTime(Slot * 15, False));
   SequenceGrid.Cells[1, Row] := Direction;
   SequenceGrid.Cells[2, Row] := SNR;
   SequenceGrid.Cells[3, Row] := Frequency;
@@ -648,7 +706,7 @@ begin
     else if MessageText = ClickedText then SequenceGrid.Objects[0, Row] := TObject(PtrUInt(ClickMark));
   { Cells whose text stays the same, such as an empty dB, keep their old colour. }
   SequenceGrid.Invalidate;
-  SequenceGrid.Row := Row;
+  SequenceGrid.Row := SequenceGrid.RowCount - 1;
   SequenceGrid.TopRow := Max(1, SequenceGrid.RowCount - SequenceGrid.VisibleRowCount);
 end;
 
@@ -1047,6 +1105,17 @@ begin
   end;
 end;
 
+{ Painting only asks for the entities. They are looked up when nothing else waits,
+  and decoding goes on in the server's own process. }
+procedure TFt8Console.FindEntities(Sender: TObject; var Done: Boolean);
+var Call: string;
+begin
+  if (UnknownEntities = nil) or (UnknownEntities.Count = 0) or (Dxcc = nil) then Exit;
+  for Call in UnknownEntities do KnownEntities.Add(Call + '=' + Dxcc.Entity(Call));
+  UnknownEntities.Clear;
+  RxList.Invalidate;
+end;
+
 procedure TFt8Console.DrawRxItem(Control: TWinControl; Index: Integer;
   ARect: TRect; State: TOwnerDrawState);
 var
@@ -1054,6 +1123,8 @@ var
   BodyStart, X: Integer;
   Style: TTextStyle;
   Mark: TDxccMark;
+  Call: string;
+  Place: Integer;
 begin
   if (Index < 0) or (Index >= RxList.Items.Count) then Exit;
   Item := RxList.Items[Index];
@@ -1099,6 +1170,21 @@ begin
       Item := Copy(Item, BodyStart, MaxInt);
     end;
     TextRect(ARect, X, ARect.Top, Item, Style);
+    Call := '';
+    if BodyStart > 0 then Call := SenderCall(Item);
+    if Call <> '' then
+    begin
+      { Sorted, so a search for CALL= ends at the entry. }
+      KnownEntities.Find(Call + '=', Place);
+      if (Place < KnownEntities.Count) and (Pos(Call + '=', KnownEntities[Place]) = 1) then
+      begin
+        X := Max(ARect.Left + EntityLeft, X + TextWidth(Item) + 8);
+        Font.Name := 'Segoe UI';
+        Font.Size := RxList.Font.Size;
+        TextRect(ARect, X, ARect.Top, Copy(KnownEntities[Place], Length(Call) + 2, MaxInt), Style);
+      end
+      else UnknownEntities.Add(Call);
+    end;
     if Mark = dmNewTail then DrawDecodeTail(RxList.Canvas, ARect);
   end;
 end;
@@ -1123,8 +1209,10 @@ begin
   end
   else if SequenceGrid.Cells[1, ARow] <> '' then
   begin
-    { Own transmissions. }
-    SequenceGrid.Canvas.Brush.Color := RGBToColor(0, 120, 215);
+    { Own transmissions; grey if cut off or not sent. }
+    if SequenceGrid.Objects[0, ARow] = TObject(PtrUInt(FailMark)) then
+      SequenceGrid.Canvas.Brush.Color := RGBToColor(130, 130, 130)
+    else SequenceGrid.Canvas.Brush.Color := RGBToColor(0, 120, 215);
     SequenceGrid.Canvas.Font.Color := clWhite;
   end;
 end;
@@ -1183,6 +1271,8 @@ destructor TFt8Console.Destroy;
 begin
   Application.RemoveAllHandlersOfObject(Self);
   FreeAndNil(Worked);
+  FreeAndNil(KnownEntities);
+  FreeAndNil(UnknownEntities);
   LiveTimer.Enabled := False;
   PendingPcm.Free;
   RxSelections.Free;

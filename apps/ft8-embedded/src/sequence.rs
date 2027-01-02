@@ -161,6 +161,16 @@ struct Lapsed {
     received_report: Option<i8>,
     /// Remaining `receive` calls, at most two per slot.
     calls_left: u8,
+    /// The `receive` calls during which nobody else is answered.
+    hold: u8,
+}
+
+/// A station that called while another contact was in progress.
+struct Waiting {
+    call: String,
+    row: DecodedMessage,
+    /// Remaining `receive` calls, at most two per slot.
+    calls_left: u8,
 }
 
 /// Times to ask a peer whose name did not arrive.
@@ -190,6 +200,8 @@ pub struct Sequencer<'a> {
     recorded: bool,
     acknowledged: Option<Acknowledged>,
     lapsed: Option<Lapsed>,
+    waiting: alloc::vec::Vec<Waiting>,
+    worked_today: alloc::collections::BTreeSet<String>,
     finished: bool,
     active: bool,
     repeats: u8,
@@ -268,6 +280,8 @@ fn cq_message(settings: &Settings<'_>, options: &QsoOptions<'_>) -> String {
 
 impl<'a> Sequencer<'a> {
     /// What this station sends at each step of the contact, as `(stage, text)`.
+    /// While it asks for the peer's name, that step shows the request and its
+    /// number, as in `XYZ UR NAME? (1/2)`.
     /// Steps addressed to a station are left out while there is none.
     pub fn step_texts(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
         [
@@ -280,7 +294,15 @@ impl<'a> Sequencer<'a> {
             ("FINAL", Stage::Final),
         ]
         .into_iter()
-        .filter_map(|(code, stage)| Some((code, self.text_for(stage)?)))
+        .filter_map(|(code, stage)| {
+            let asking = self.asking_name || self.plan.is_none() && self.name_requests > 0;
+            if stage == Stage::Name && self.stage == stage && asking {
+                let number = self.name_requests;
+                let text = self.name_request()?;
+                return Some((code, format!("{text} ({number}/{NAME_REQUESTS})")));
+            }
+            Some((code, self.text_for(stage)?))
+        })
     }
 
     pub fn tx_frequency_hz(&self) -> f32 {
@@ -374,6 +396,8 @@ impl<'a> Sequencer<'a> {
             recorded: false,
             acknowledged: None,
             lapsed: None,
+            waiting: alloc::vec::Vec::new(),
+            worked_today: alloc::collections::BTreeSet::new(),
             finished: false,
             active: false,
             repeats: 0,
@@ -392,6 +416,9 @@ impl<'a> Sequencer<'a> {
     fn give_up(&mut self) {
         // Five minutes when both decodes of every slot are delivered.
         const CALLS: u8 = 40;
+        // A station we chose to call may be busy with others: 90 seconds.
+        const HOLD: u8 = 6;
+        let called_by_us = self.answering_cq;
         let lapsed = matches!(
             self.stage,
             Stage::Calling | Stage::Grid | Stage::Report | Stage::RogerReport
@@ -404,6 +431,7 @@ impl<'a> Sequencer<'a> {
             sent_report: self.sent_report,
             received_report: self.received_report,
             calls_left: CALLS,
+            hold: if called_by_us { HOLD } else { 0 },
         });
         if self.settings.single_shot {
             self.stop();
@@ -411,6 +439,76 @@ impl<'a> Sequencer<'a> {
             self.start_cq();
         }
         self.lapsed = lapsed;
+        self.answer_waiting();
+    }
+
+    /// Stations that are not answered after a contact: they may call again, but a
+    /// CQ comes first.
+    pub fn set_worked_today(&mut self, calls: alloc::collections::BTreeSet<String>) {
+        self.worked_today = calls;
+    }
+
+    /// Forget who called during this contact, as when the transmit slots change.
+    pub fn forget_callers(&mut self) {
+        self.waiting.clear();
+    }
+
+    /// Keep the calls that cannot be answered now, and forget stations that went
+    /// on to somebody else.
+    fn note_callers(&mut self, slot: &SlotResult) {
+        // Two minutes when both decodes of every slot are delivered.
+        const CALLS: u8 = 8;
+        for waiting in &mut self.waiting {
+            waiting.calls_left -= 1;
+        }
+        self.waiting.retain(|waiting| waiting.calls_left > 0);
+        for row in &slot.messages {
+            let direct = words(&row.text).next() == Some(self.settings.call);
+            if direct && let Some((call, _, _)) = self.candidate(row, false) {
+                self.waiting.retain(|waiting| waiting.call != call);
+                if self.peer.as_deref() != Some(call) {
+                    self.waiting.push(Waiting {
+                        call: call.into(),
+                        row: row.clone(),
+                        calls_left: CALLS,
+                    });
+                }
+            } else if !direct {
+                // `CQ NYP JA1ABC PM95` or `JA3XYZ JA1ABC -10`.
+                let skip = usize::from(words(&row.text).next() != Some("CQ"));
+                self.waiting.retain(|waiting| {
+                    words(&row.text)
+                        .skip(1)
+                        .take(2 - skip)
+                        .all(|word| word != waiting.call)
+                });
+            }
+        }
+    }
+
+    /// Answer a station that called during the last contact instead of calling CQ.
+    fn answer_waiting(&mut self) {
+        if !self.awaiting_caller()
+            || matches!(
+                self.settings.auto_seq,
+                AutoSeq::Manual | AutoSeq::StrongestBeforeTx
+            )
+        {
+            return;
+        }
+        let rows: alloc::vec::Vec<_> = self
+            .waiting
+            .iter()
+            .filter(|waiting| !self.worked_today.contains(&waiting.call))
+            .map(|waiting| waiting.row.clone())
+            .collect();
+        if let Some(row) = self.best_caller(&rows) {
+            // The last station may still need them once this contact is over.
+            let (lapsed, acknowledged) = (self.lapsed.take(), self.acknowledged.take());
+            self.select(row);
+            self.lapsed = lapsed;
+            self.acknowledged = acknowledged;
+        }
     }
 
     /// The station whose late answer would resume an exchange that timed out;
@@ -483,6 +581,7 @@ impl<'a> Sequencer<'a> {
         self.reset();
         self.acknowledged = None;
         self.lapsed = None;
+        self.forget_callers();
         self.active = false;
     }
 
@@ -499,8 +598,13 @@ impl<'a> Sequencer<'a> {
         self.acknowledged = None;
         self.lapsed = None;
         self.active = true;
+        self.waiting.retain(|waiting| waiting.call != call);
         self.peer = Some(call.into());
         self.answering_cq = words(&row.text).next() != Some(self.settings.call);
+        if self.answering_cq {
+            // This may change our transmit slots to those of the earlier callers.
+            self.forget_callers();
+        }
         self.peer_frequency = row.freq_hz;
         self.sent_report = snr(row);
         self.received_report = received;
@@ -590,8 +694,14 @@ impl<'a> Sequencer<'a> {
         self.worked.insert(call.into());
     }
 
+    /// Whether a caller would be answered now.
     pub fn awaiting_caller(&self) -> bool {
-        self.active && self.peer.is_none()
+        self.active && self.peer.is_none() && !self.holding()
+    }
+
+    /// Whether we still wait for a late answer of the station we called.
+    fn holding(&self) -> bool {
+        self.lapsed.as_ref().is_some_and(|last| last.hold > 0)
     }
 
     /// Rank eligible calls available to the caller at the transmit deadline.
@@ -637,6 +747,9 @@ impl<'a> Sequencer<'a> {
     /// Consume one receive slot in chronological order. A slot may be delivered
     /// in parts (early decode, then newly found rows), but do not repeat rows.
     pub fn receive(&mut self, slot: &SlotResult) {
+        if self.active {
+            self.note_callers(slot);
+        }
         if self.peer.is_none() && self.resend_acknowledgement(slot) {
             return;
         }
@@ -644,6 +757,14 @@ impl<'a> Sequencer<'a> {
             self.resume_lapsed(slot);
         }
         if !self.active {
+            return;
+        }
+        if self.peer.is_none() && self.holding() {
+            // Others who call now were noted above.
+            if let Some(last) = &mut self.lapsed {
+                last.hold -= 1;
+            }
+            self.answer_waiting();
             return;
         }
         if self.peer.is_none() {
@@ -1100,6 +1221,7 @@ impl<'a> Sequencer<'a> {
         self.finished = finished;
         self.active = !self.settings.single_shot;
         self.refresh_plan();
+        self.answer_waiting();
     }
 
     fn refresh_plan(&mut self) {

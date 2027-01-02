@@ -1,10 +1,10 @@
 object Console: TFt8Console
   Left = 0
   Top = 0
-  Width = 820
+  Width = 900
   Height = 830
   Caption = 'FT8 Console'
-  ClientWidth = 820
+  ClientWidth = 900
   ClientHeight = 830
   Position = poScreenCenter
   OnShow = FormShown
@@ -12,7 +12,7 @@ object Console: TFt8Console
   object BandBar: TPanel
     Left = 0
     Top = 0
-    Width = 820
+    Width = 900
     Height = 38
     Align = alTop
     BevelOuter = bvNone
@@ -65,7 +65,7 @@ object Console: TFt8Console
       OnClick = SetupClick
     end
     object DialLabel: TLabel
-      Left = 607
+      Left = 668
       Top = 10
       Width = 79
       Height = 20
@@ -74,11 +74,12 @@ object Console: TFt8Console
       Anchors = [akTop, akRight]
     end
     object TxRfEdit: TEdit
-      Left = 690
+      Left = 752
       Top = 4
       Width = 124
       Height = 28
       Anchors = [akTop, akRight]
+      Alignment = taCenter
       ReadOnly = True
       Text = '—'
       TabOrder = 3
@@ -87,7 +88,7 @@ object Console: TFt8Console
   object DeviceBar: TPanel
     Left = 0
     Top = 38
-    Width = 820
+    Width = 900
     Height = 38
     Align = alTop
     BevelOuter = bvNone
@@ -133,14 +134,18 @@ object Console: TFt8Console
       OnClick = TuneClick
     end
     object InputLabel: TLabel
-      Left = 598
+      Left = 594
       Top = 10
+      Width = 70
+      Height = 20
+      Alignment = taRightJustify
+      AutoSize = False
       Caption = 'Input 50%'
     end
     object InputSlider: TTrackBar
-      Left = 670
+      Left = 664
       Top = 3
-      Width = 148
+      Width = 154
       Height = 32
       Max = 100
       Position = 50
@@ -151,7 +156,7 @@ object Console: TFt8Console
   object Bar: TPanel
     Left = 0
     Top = 76
-    Width = 820
+    Width = 900
     Height = 40
     Align = alTop
     BevelOuter = bvNone
@@ -193,13 +198,17 @@ object Console: TFt8Console
       OnPaint = TxButtonPaint
     end
     object PowerLabel: TLabel
-      Left = 598
-      Top = 1
+      Left = 594
+      Top = 10
+      Width = 70
+      Height = 20
+      Alignment = taRightJustify
+      AutoSize = False
       Caption = 'Output 10%'
     end
     object OneQsoBox: TCheckBox
-      Left = 598
-      Top = 18
+      Left = 826
+      Top = 10
       Width = 68
       Height = 19
       Caption = '1QSO'
@@ -210,9 +219,9 @@ object Console: TFt8Console
       OnClick = OneQsoClick
     end
     object PowerSlider: TTrackBar
-      Left = 670
+      Left = 664
       Top = 3
-      Width = 148
+      Width = 154
       Height = 32
       Max = 100
       Position = 10
@@ -223,7 +232,7 @@ object Console: TFt8Console
   object PlanPane: TPanel
     Left = 0
     Top = 778
-    Width = 820
+    Width = 900
     Height = 52
     Align = alBottom
     BevelOuter = bvNone
@@ -231,7 +240,7 @@ object Console: TFt8Console
     object TxLabel: TLabel
       Left = 0
       Top = 0
-      Width = 820
+      Width = 900
       Height = 20
       Caption = 'TX: —'
       Align = alTop
@@ -239,7 +248,7 @@ object Console: TFt8Console
     object StatusLabel: TLabel
       Left = 0
       Top = 32
-      Width = 820
+      Width = 900
       Height = 20
       Caption = 'Server:'
       Align = alBottom
@@ -248,7 +257,7 @@ object Console: TFt8Console
   object LeftPane: TPanel
     Left = 0
     Top = 116
-    Width = 348
+    Width = 500
     Height = 662
     Align = alLeft
     BevelOuter = bvNone
@@ -256,15 +265,15 @@ object Console: TFt8Console
     object RxHeading: TLabel
       Left = 0
       Top = 0
-      Width = 348
+      Width = 500
       Height = 20
-      Caption = 'RX | Decoded messages'
+      Caption = 'RX | Decoded messages and DXCC entity'
       Align = alTop
     end
     object RxList: TListBox
       Left = 0
       Top = 20
-      Width = 348
+      Width = 500
       Height = 642
       Align = alClient
       Font.Name = 'Consolas'
@@ -277,14 +286,14 @@ object Console: TFt8Console
     end
   end
   object Split: TSplitter
-    Left = 348
+    Left = 500
     Top = 116
     Width = 5
     Height = 662
     Align = alLeft
   end
   object RightPane: TPanel
-    Left = 353
+    Left = 505
     Top = 116
     Width = 467
     Height = 662

@@ -685,3 +685,200 @@ fn only_the_awaited_name_is_marked() {
     assert!(qso.is_peer_name(&name));
     assert!(!qso.is_peer_name(&row("OTH/HANA 73", -12.0, 1470.0)));
 }
+
+/// A party contact up to our RRR, still to be closed with the names.
+fn party_contact<'a>() -> Sequencer<'a> {
+    let options = ft8_embedded::sequence::QsoOptions {
+        final_repeats: Some(1),
+        ..Default::default()
+    };
+    let mut s = settings(Exchange::NewYearParty { name: "TARO" });
+    s.single_shot = false;
+    let mut qso = Sequencer::with_options(s, options).unwrap();
+    qso.start_cq();
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    qso
+}
+
+fn close(qso: &mut Sequencer<'_>) {
+    rx(qso, "XYZ/JIRO 73");
+    send(qso, "OP TARO 73");
+    assert_eq!(qso.take_contact().unwrap().call, "JA3XYZ");
+}
+
+#[test]
+fn a_call_during_a_contact_is_answered_after_it() {
+    let mut qso = party_contact();
+    rx(&mut qso, "JA1ABC JA7RST PM98");
+    close(&mut qso);
+    send(&mut qso, "JA7RST JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA7RST R-05");
+    send(&mut qso, "JA7RST JA1ABC RRR");
+    rx(&mut qso, "RST/KEN 73");
+    send(&mut qso, "OP TARO 73");
+    assert_eq!(qso.take_contact().unwrap().call, "JA7RST");
+    // Answered once.
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+
+    // With a report, and without the peer's name.
+    let mut qso = party_contact();
+    rx(&mut qso, "JA1ABC JA7RST -03");
+    send(&mut qso, "OP TARO 73");
+    rx(&mut qso, "JA9ZZZ JA3XYZ PM74");
+    assert_eq!(qso.take_contact().unwrap().name, None);
+    send(&mut qso, "JA7RST JA1ABC R-12");
+}
+
+#[test]
+fn callers_that_left_or_waited_too_long_are_forgotten() {
+    for gone in ["JA9ZZZ JA7RST PM98", "CQ NYP JA7RST PM98", "CQ JA7RST PM98"] {
+        let mut qso = party_contact();
+        rx(&mut qso, "JA1ABC JA7RST PM98");
+        rx(&mut qso, gone);
+        close(&mut qso);
+        send(&mut qso, "CQ NYP JA1ABC PM95");
+    }
+    for (others, answered) in [(5, true), (8, false)] {
+        let mut qso = party_contact();
+        rx(&mut qso, "JA1ABC JA7RST PM98");
+        for _ in 0..others {
+            // Somebody else calling that station says nothing about it.
+            rx(&mut qso, "JA7RST JA9ZZZ PM86");
+        }
+        close(&mut qso);
+        let next = qso.next_tx().unwrap().text.as_str();
+        assert_eq!(next == "JA7RST JA1ABC -12", answered, "{next}");
+    }
+    // Worked already today: a CQ comes first.
+    let mut qso = party_contact();
+    qso.set_worked_today(["JA7RST".into()].into());
+    rx(&mut qso, "JA1ABC JA7RST PM98");
+    close(&mut qso);
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+    rx(&mut qso, "JA1ABC JA7RST PM98");
+    send(&mut qso, "JA7RST JA1ABC -12");
+    // Our transmit slots may have changed for a station picked from the list.
+    let mut qso = party_contact();
+    rx(&mut qso, "JA1ABC JA7RST PM98");
+    assert!(qso.select(&row("CQ NYP JA3XYZ PM74", -12.0, 1470.0)));
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    rx(&mut qso, "JA1ABC JA3XYZ R-08");
+    send(&mut qso, "JA3XYZ JA1ABC RRR");
+    close(&mut qso);
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+    // Stopped by hand, or one contact only.
+    let mut qso = party_contact();
+    rx(&mut qso, "JA1ABC JA7RST PM98");
+    qso.stop();
+    qso.start_cq();
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+    let mut qso = party_contact();
+    rx(&mut qso, "JA1ABC JA7RST PM98");
+    qso.set_single_shot(true);
+    close(&mut qso);
+    assert!(qso.idle());
+}
+
+#[test]
+fn the_other_of_two_callers_is_next() {
+    let mut s = settings(Exchange::Standard);
+    s.single_shot = false;
+    let mut qso = Sequencer::new(s).unwrap();
+    qso.start_cq();
+    qso.receive(&SlotResult {
+        messages: vec![
+            row("JA1ABC JA3XYZ PM74", -18.0, 1440.0),
+            row("JA1ABC JA2XYZ PM84", -9.0, 1470.0),
+        ],
+    });
+    send(&mut qso, "JA2XYZ JA1ABC -09");
+    rx(&mut qso, "JA1ABC JA2XYZ R-08");
+    send(&mut qso, "JA2XYZ JA1ABC RR73");
+    assert_eq!(qso.take_contact().unwrap().call, "JA2XYZ");
+    send(&mut qso, "JA3XYZ JA1ABC -18");
+}
+
+#[test]
+fn a_station_we_call_is_not_left_for_other_callers() {
+    let party = || {
+        let mut s = settings(Exchange::NewYearParty { name: "TARO" });
+        s.single_shot = false;
+        Sequencer::new(s).unwrap()
+    };
+    let caller = "JA1ABC JA7RST -08";
+    let give_up = || {
+        let mut qso = party();
+        assert!(qso.select(&row("CQ JA3XYZ/1", -14.0, 1470.0)));
+        for _ in 0..3 {
+            send(&mut qso, "<JA3XYZ/1> JA1ABC -14");
+            rx(&mut qso, caller);
+            rx(&mut qso, "JA9ZZZ <JA3XYZ/1> +15");
+        }
+        qso
+    };
+    // On the air: a busy station answered a minute after our last call, while
+    // another one kept calling.
+    let mut qso = party();
+    assert!(qso.select(&row("CQ JA3XYZ/1", -14.0, 1470.0)));
+    for _ in 0..2 {
+        send(&mut qso, "<JA3XYZ/1> JA1ABC -14");
+        rx(&mut qso, caller);
+    }
+    send(&mut qso, "<JA3XYZ/1> JA1ABC -14");
+    for _ in 0..3 {
+        rx(&mut qso, caller);
+        assert!(!qso.awaiting_caller());
+    }
+    send(&mut qso, "CQ NYP JA1ABC PM95");
+    rx(&mut qso, "JA1ABC <JA3XYZ/1> R+09");
+    send(&mut qso, "<JA3XYZ/1> JA1ABC RRR");
+    // The other caller has its turn after that contact.
+    rx(&mut qso, "XYZ/JIRO 73");
+    send(&mut qso, "OP TARO 73");
+    assert_eq!(qso.take_contact().unwrap().call, "JA3XYZ/1");
+    send(&mut qso, "JA7RST JA1ABC R-12");
+
+    // Without an answer it has its turn as well, when the wait is over.
+    let mut qso = give_up();
+    for _ in 0..3 {
+        assert_eq!(qso.next_tx().unwrap().text, "CQ NYP JA1ABC PM95");
+        rx(&mut qso, caller);
+    }
+    rx(&mut qso, caller);
+    send(&mut qso, "JA7RST JA1ABC R-12");
+
+    // A station that called us and fell silent may be left.
+    let mut qso = party();
+    qso.start_cq();
+    rx(&mut qso, "JA1ABC JA3XYZ PM74");
+    for _ in 0..2 {
+        send(&mut qso, "JA3XYZ JA1ABC -12");
+        rx(&mut qso, "JA1ABC JA7RST PM98");
+    }
+    send(&mut qso, "JA3XYZ JA1ABC -12");
+    send(&mut qso, "JA7RST JA1ABC -12");
+}
+
+#[test]
+fn requests_for_the_name_are_numbered() {
+    let step = |qso: &Sequencer<'_>| {
+        qso.step_texts()
+            .find(|(code, _)| *code == "NAME")
+            .unwrap()
+            .1
+    };
+    let mut qso = without_peer_name();
+    assert_eq!(step(&qso), "OP TARO 73");
+    for expected in ["XYZ UR NAME? (1/2)", "XYZ UR NAME? (2/2)"] {
+        rx(&mut qso, "JA9ZZZ JA8AAA 73");
+        assert_eq!(step(&qso), expected);
+        send(&mut qso, "XYZ UR NAME?");
+        assert_eq!(step(&qso), expected);
+    }
+    // Our name again, because the peer missed it.
+    rx(&mut qso, "JA1ABC JA3XYZ RRR");
+    assert_eq!(step(&qso), "OP TARO 73");
+}

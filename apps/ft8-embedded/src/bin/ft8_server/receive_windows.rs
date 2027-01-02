@@ -66,6 +66,7 @@ pub(super) fn worker(state: &Mutex<Server<'_>>, shutdown: &AtomicBool) {
                         state.apply_timed_caller(slot);
                         let plan = state.sequence.next_tx().cloned().unwrap_or(previous_plan);
                         state.activity = if live.is_some() { "TX" } else { "TX TEST" };
+                        state.started_tx = Some((slot, plan.clone()));
                         state.live_pcm.clear();
                         state.automatic_error.clear();
                         (
@@ -199,6 +200,8 @@ fn simulate_tx(
             state.sequence.transmitted();
         }
         state.latest_tx = Some((slot, plan));
+    } else {
+        state.failed_tx = Some(slot);
     }
 }
 
