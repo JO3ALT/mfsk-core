@@ -2,7 +2,7 @@ unit ConsoleWindow;
 {$mode objfpc}{$H+}
 interface
 uses Classes, SysUtils, Process, Forms, Controls, ExtCtrls, StdCtrls, Grids, Dialogs,
-  Graphics, Buttons, ComCtrls, Types, WaterfallWindow, DxccHighlights;
+  Graphics, Buttons, ComCtrls, Types, WaterfallWindow, DxccHighlights, WorkedLog;
 
 type
   EServerAbsent = class(Exception);
@@ -101,6 +101,7 @@ type
     TxHz: Double;
     procedure UpdateTxRf;
     procedure CheckWorked(Sender: TObject; var Done: Boolean);
+    function DecodeMark(const MessageText: string; out Shade: TWorkedMark): TDxccMark;
     procedure FindEntities(Sender: TObject; var Done: Boolean);
     procedure SaveState;
     procedure RestoreState;
@@ -133,7 +134,7 @@ var
   DemoMode: Boolean = False;
 
 implementation
-uses LazFileUtils, DateUtils, WorkedLog, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
+uses LazFileUtils, DateUtils, LocalPorts, IniFiles, Sockets, Math, SetupDialog, LCLType
   {$IFDEF UNIX}, BaseUnix{$ELSE}, WinSock2{$ENDIF};
 
 const
@@ -225,6 +226,8 @@ begin
   if not FileExists(WorkedPath) then
     WorkedPath := ExpandFileName(ExeDir + '../lotw_entities.csv');
   Dxcc := TDxccHighlights.Create(ExeDir + 'dxcc_entities.tsv', WorkedPath);
+  if Worked <> nil then
+    Dxcc.LoadContacts(ExtractFilePath(WorkedPath) + 'band_contacts.csv');
   SequenceGrid.Cells[0, 0] := 'Time';
   SequenceGrid.Cells[1, 0] := 'I/O';
   SequenceGrid.Cells[2, 0] := 'dB';
@@ -1063,7 +1066,15 @@ begin
   AFont.Size := BaseSize + 1;
 end;
 
-procedure SetDecodeColors(ACanvas: TCanvas; Mark: TDxccMark);
+const
+  NewEntityColor = TColor($973869);
+  { For a station worked on another band only. }
+  LightEntityColor = TColor($F0C8DC);
+  { Not worked today on this band, and worked on another band only. }
+  GreenColor = TColor($7DCD6E);
+  LightGreenColor = TColor($D0F0CD);
+
+procedure SetDecodeColors(ACanvas: TCanvas; Mark: TDxccMark; Shade: TWorkedMark = wmNone);
 begin
   case Mark of
     dmOwnCall:
@@ -1072,36 +1083,78 @@ begin
         ACanvas.Font.Color := clBlack;
       end;
     dmNewRow:
+      if Shade = wmOtherBand then
       begin
-        ACanvas.Brush.Color := RGBToColor(105, 56, 151);
+        ACanvas.Brush.Color := LightEntityColor;
+        ACanvas.Font.Color := clBlack;
+      end
+      else
+      begin
+        ACanvas.Brush.Color := NewEntityColor;
         ACanvas.Font.Color := clWhite;
       end;
   end;
 end;
 
-procedure DrawDecodeTail(ACanvas: TCanvas; const Area: TRect);
+function EntityColor(Shade: TWorkedMark): TColor;
+begin
+  if Shade = wmOtherBand then Result := LightEntityColor else Result := NewEntityColor;
+end;
+
+procedure DrawDecodeTail(ACanvas: TCanvas; const Area: TRect; Color: TColor);
 var Bar: TRect;
 begin
   Bar := Area;
   Bar.Left := Max(Bar.Left, Bar.Right - 11);
   InflateRect(Bar, -2, -2);
   if (Bar.Right <= Bar.Left) or (Bar.Bottom <= Bar.Top) then Exit;
-  ACanvas.Brush.Color := RGBToColor(105, 56, 151);
+  ACanvas.Brush.Color := Color;
   ACanvas.FillRect(Bar);
 end;
 
 { Look at the contact log while nothing else waits to be done. }
 procedure TFt8Console.CheckWorked(Sender: TObject; var Done: Boolean);
-var Band: string;
+var Band, Line: string; NewLog: Boolean;
 begin
   if (Worked = nil) or (GetTickCount64 - WorkedChecked < 1000) then Exit;
   WorkedChecked := GetTickCount64;
   { 40 m is 40m in the log. }
   Band := Copy(BandBox.Text, 1, Pos(' ', BandBox.Text) - 1) + 'm';
-  if TWorkedLog(Worked).Refresh or (Band <> WorkedBand) then
+  NewLog := TWorkedLog(Worked).Refresh;
+  if NewLog and (Dxcc <> nil) then
+    for Line in TWorkedLog(Worked).Contacts do
+      Dxcc.AddContact(Copy(Line, 1, Pos(' ', Line) - 1), Copy(Line, Pos(' ', Line) + 1, MaxInt));
+  if NewLog or (Band <> WorkedBand) then
   begin
     WorkedBand := Band;
     RxList.Invalidate;
+    SequenceGrid.Invalidate;
+  end;
+end;
+
+{ Shade is for green, where there is no other mark, and for purple. A station of a
+  new entity loses its mark once the contact log of any day has it on this band, and
+  is light purple if the log has it on another band only. So is a station whose
+  entity is confirmed, but has no contact on this band. }
+function TFt8Console.DecodeMark(const MessageText: string; out Shade: TWorkedMark): TDxccMark;
+var Call: string;
+begin
+  Shade := wmNone;
+  Result := dmNone;
+  if Dxcc <> nil then Result := Dxcc.Classify(MessageText, OwnCall);
+  if (Worked = nil) or (Result = dmOwnCall) then Exit;
+  Call := SenderCall(MessageText);
+  if Result = dmNone then
+  begin
+    if (Dxcc <> nil) and (WorkedBand <> '') and Dxcc.NewOnBand(Call, WorkedBand) then
+      Result := Dxcc.Classify(MessageText, OwnCall, True);
+    if Result = dmNone then Shade := TWorkedLog(Worked).Mark(Call, WorkedBand)
+    else Shade := wmOtherBand;
+  end
+  else
+  begin
+    Shade := TWorkedLog(Worked).MarkEver(Call, WorkedBand);
+    if Shade = wmNone then Result := dmNone;
   end;
 end;
 
@@ -1123,6 +1176,8 @@ var
   BodyStart, X: Integer;
   Style: TTextStyle;
   Mark: TDxccMark;
+  Shade: TWorkedMark;
+  Tail: TColor;
   Call: string;
   Place: Integer;
 begin
@@ -1131,8 +1186,8 @@ begin
   BodyStart := Pos(' Hz  ', Item);
   if BodyStart > 0 then Inc(BodyStart, Length(' Hz  '));
   Mark := dmNone;
-  if Assigned(Dxcc) and (BodyStart > 0) then
-    Mark := Dxcc.Classify(Copy(Item, BodyStart, MaxInt), OwnCall);
+  Shade := wmNone;
+  if BodyStart > 0 then Mark := DecodeMark(Copy(Item, BodyStart, MaxInt), Shade);
   with RxList.Canvas do
   begin
     Font.Assign(RxList.Font);
@@ -1146,13 +1201,22 @@ begin
       Brush.Color := RxList.Color;
       Font.Color := clWindowText;
     end;
-    SetDecodeColors(RxList.Canvas, Mark);
+    SetDecodeColors(RxList.Canvas, Mark, Shade);
     { The other colours come first: green only where there is none of them. }
-    if (Mark = dmNone) and (BodyStart > 0) and (Worked <> nil) and not (odSelected in State) then
-      case TWorkedLog(Worked).Mark(SenderCall(Copy(Item, BodyStart, MaxInt)), WorkedBand) of
-        wmNewOnBand: Brush.Color := RGBToColor(110, 205, 125);
-        wmOtherBand: Brush.Color := RGBToColor(205, 240, 208);
+    Tail := clNone;
+    if Mark = dmNewTail then Tail := EntityColor(Shade)
+    else if Mark = dmNone then
+      case Shade of
+        wmNewOnBand: Tail := GreenColor;
+        wmOtherBand: Tail := LightGreenColor;
       end;
+    { Like purple, green fills the row of a station that calls CQ or ends a contact. }
+    if (Mark = dmNone) and (Tail <> clNone) and (Dxcc <> nil)
+      and (Dxcc.Classify(Copy(Item, BodyStart, MaxInt), OwnCall, True) = dmNewRow) then
+    begin
+      if not (odSelected in State) then Brush.Color := Tail;
+      Tail := clNone;
+    end;
     FillRect(ARect);
     Style := TextStyle;
     Style.Alignment := taLeftJustify;
@@ -1185,12 +1249,13 @@ begin
       end
       else UnknownEntities.Add(Call);
     end;
-    if Mark = dmNewTail then DrawDecodeTail(RxList.Canvas, ARect);
+    if Tail <> clNone then DrawDecodeTail(RxList.Canvas, ARect, Tail);
   end;
 end;
 
 procedure TFt8Console.PrepareSequenceCell(Sender: TObject; ACol, ARow: Integer;
   AState: TGridDrawState);
+var Mark: TDxccMark; Shade: TWorkedMark;
 begin
   if ARow = 0 then Exit;
   { The newest row is the selected one. Its colour must not depend on that. }
@@ -1203,8 +1268,11 @@ begin
     else if SequenceGrid.Objects[0, ARow] = TObject(PtrUInt(ClickMark)) then
       { Close to the colour of calls to this station, but lighter. }
       SequenceGrid.Canvas.Brush.Color := RGBToColor(255, 170, 125)
-    else if Assigned(Dxcc) then
-      SetDecodeColors(SequenceGrid.Canvas, Dxcc.Classify(SequenceGrid.Cells[4, ARow], OwnCall));
+    else
+    begin
+      Mark := DecodeMark(SequenceGrid.Cells[4, ARow], Shade);
+      SetDecodeColors(SequenceGrid.Canvas, Mark, Shade);
+    end;
     if ACol = 4 then EnlargeMessageFont(SequenceGrid.Canvas.Font);
   end
   else if SequenceGrid.Cells[1, ARow] <> '' then
@@ -1219,11 +1287,12 @@ end;
 
 procedure TFt8Console.DrawSequenceCell(Sender: TObject; ACol, ARow: Integer;
   ARect: TRect; AState: TGridDrawState);
+var Shade: TWorkedMark;
 begin
-  if Assigned(Dxcc) and (ACol = 4) and (ARow > 0)
+  if (ACol = 4) and (ARow > 0)
       and (SequenceGrid.Cells[1, ARow] = 'RX')
-      and (Dxcc.Classify(SequenceGrid.Cells[4, ARow], OwnCall) = dmNewTail) then
-    DrawDecodeTail(SequenceGrid.Canvas, ARect);
+      and (DecodeMark(SequenceGrid.Cells[4, ARow], Shade) = dmNewTail) then
+    DrawDecodeTail(SequenceGrid.Canvas, ARect, EntityColor(Shade));
 end;
 
 procedure TFt8Console.RemovePreview;

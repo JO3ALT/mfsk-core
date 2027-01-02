@@ -6,11 +6,12 @@ uses Classes, SysUtils;
 type
   TWorkedMark = (wmNone, wmNewOnBand, wmOtherBand);
 
-  { The stations in the contact log of today, by this computer's date. }
+  { The stations in the contact log. Today is by this computer's date. }
   TWorkedLog = class
   private
     LogPath: string;
-    Calls: TStringList;
+    { CALL BAND of today, and of every day. }
+    Calls, AllCalls: TStringList;
     LoadedSize: Int64;
     LoadedAge: LongInt;
     LoadedDay: TDateTime;
@@ -24,6 +25,10 @@ type
     function Refresh: Boolean;
     { wmNone without a log, or for a station worked on Band (such as 40m). }
     function Mark(const Call, Band: string): TWorkedMark;
+    { The same for every day; wmNewOnBand also without a log. }
+    function MarkEver(const Call, Band: string): TWorkedMark;
+    { Lines of CALL band. }
+    property Contacts: TStringList read AllCalls;
   end;
 
 { The station that sent a decoded message. }
@@ -77,6 +82,9 @@ begin
   Calls := TStringList.Create;
   Calls.Sorted := True;
   Calls.Duplicates := dupIgnore;
+  AllCalls := TStringList.Create;
+  AllCalls.Sorted := True;
+  AllCalls.Duplicates := dupIgnore;
   if not FileExists(ConfigPath) then Exit;
   LogPath := 'qso.csv';
   Lines := TStringList.Create;
@@ -94,6 +102,7 @@ end;
 destructor TWorkedLog.Destroy;
 begin
   Calls.Free;
+  AllCalls.Free;
   inherited Destroy;
 end;
 
@@ -127,35 +136,47 @@ end;
 
 procedure TWorkedLog.Load(Stream: TStream);
 var Lines: TStringList; Fields: TStringArray; I: Integer;
-  First, Utc: Int64;
+  First, Utc: Int64; Call: string;
 begin
   First := DateTimeToUnix(Date, False);
   Lines := TStringList.Create;
   try
     Lines.LoadFromStream(Stream);
     Calls.Clear;
-    { Newest last: stop at the first contact of an earlier day. }
-    for I := Lines.Count - 1 downto 1 do
+    AllCalls.Clear;
+    for I := 1 to Lines.Count - 1 do
     begin
       Fields := Lines[I].Split([',']);
       if (Length(Fields) < 6) or not TryStrToInt64(Fields[0], Utc) then Continue;
-      if Utc < First then Break;
-      Calls.Add(StringReplace(Fields[1], '"', '', [rfReplaceAll]) + ' ' + Fields[5]);
+      Call := StringReplace(Fields[1], '"', '', [rfReplaceAll]);
+      AllCalls.Add(Call + ' ' + Fields[5]);
+      if Utc >= First then Calls.Add(Call + ' ' + Fields[5]);
     end;
   finally
     Lines.Free;
   end;
 end;
 
-function TWorkedLog.Mark(const Call, Band: string): TWorkedMark;
+function MarkIn(List: TStringList; const Call, Band: string): TWorkedMark;
 var Index: Integer;
 begin
-  if not Loaded or (Call = '') then Exit(wmNone);
-  if Calls.Find(Call + ' ' + Band, Index) then Exit(wmNone);
+  if List.Find(Call + ' ' + Band, Index) then Exit(wmNone);
   { Find leaves Index where the entry would be; the call's others are around it. }
-  if (Index < Calls.Count) and (Pos(Call + ' ', Calls[Index]) = 1)
-    or (Index > 0) and (Pos(Call + ' ', Calls[Index - 1]) = 1) then Exit(wmOtherBand);
+  if (Index < List.Count) and (Pos(Call + ' ', List[Index]) = 1)
+    or (Index > 0) and (Pos(Call + ' ', List[Index - 1]) = 1) then Exit(wmOtherBand);
   Result := wmNewOnBand;
+end;
+
+function TWorkedLog.Mark(const Call, Band: string): TWorkedMark;
+begin
+  if not Loaded or (Call = '') then Exit(wmNone);
+  Result := MarkIn(Calls, Call, Band);
+end;
+
+function TWorkedLog.MarkEver(const Call, Band: string): TWorkedMark;
+begin
+  if not Loaded or (Call = '') then Exit(wmNewOnBand);
+  Result := MarkIn(AllCalls, Call, Band);
 end;
 
 end.

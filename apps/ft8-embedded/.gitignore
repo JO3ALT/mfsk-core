@@ -1,6 +1,7 @@
 /target/
 /server.conf
 /lotw_entities.csv
+/band_contacts.csv
 *.level
 *.adi
 qso.csv*

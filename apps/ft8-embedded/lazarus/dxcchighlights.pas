@@ -15,6 +15,8 @@ type
     Prefixes, EntityPrefixes, Entities: TStringList;
     { CALL=name for single stations, and NAME=shown name. }
     ExactCalls, ShownNames: TStringList;
+    { ENTITY=band for the contacts that were added. }
+    BandEntities: TStringList;
     procedure LoadExceptions(const Path: string);
     procedure LoadEntities(const ReferencePath: string);
     function PrefixValue(List: TStringList; const Call: string; MinLength: Integer = 1): PtrInt;
@@ -23,9 +25,16 @@ type
   public
     constructor Create(const ReferencePath, WorkedPath: string);
     destructor Destroy; override;
-    function Classify(const MessageText, OwnCall: string): TDxccMark;
+    { AnyStation gives the mark as if every station were of a new entity. }
+    function Classify(const MessageText, OwnCall: string;
+      AnyStation: Boolean = False): TDxccMark;
     { The name of the station's DXCC entity, or '' if it is not known. }
     function Entity(const Call: string): string;
+    { Path holds lines of CALL,band. }
+    procedure LoadContacts(const Path: string);
+    procedure AddContact(const Call, Band: string);
+    { Whether no contact with the station's entity on Band is known, among others. }
+    function NewOnBand(const Call, Band: string): Boolean;
   end;
 
 implementation
@@ -85,6 +94,9 @@ begin
   EntityPrefixes.CaseSensitive := True;
   ExactCalls := TStringList.Create;
   ShownNames := TStringList.Create;
+  BandEntities := TStringList.Create;
+  BandEntities.Sorted := True;
+  BandEntities.Duplicates := dupIgnore;
   Entities.Add('');
   LoadExceptions(ExtractFilePath(ReferencePath) + 'dxcc_exceptions.tsv');
   LoadEntities(ReferencePath);
@@ -162,13 +174,18 @@ begin
   Entities.Free;
   ExactCalls.Free;
   ShownNames.Free;
+  BandEntities.Free;
   inherited Destroy;
 end;
 
 function TDxccHighlights.PrefixValue(List: TStringList; const Call: string;
   MinLength: Integer): PtrInt;
-var N, Index: Integer;
+var N, Index, Size: Integer;
 begin
+  { Only KG4 with two letters is at Guantanamo Bay. The others are in the USA. }
+  Size := Pos('/', Call + '/') - 1;
+  if (Copy(Call, 1, 3) = 'KG4') and (Size <> 3) and (Size <> 5) then
+    Exit(PrefixValue(List, 'K', MinLength));
   for N := Length(Call) downto MinLength do
   begin
     Index := List.IndexOf(Copy(Call, 1, N));
@@ -282,9 +299,38 @@ begin
   if (Length(Call) > 2) and (Call[1] in ['M', '2']) and (Call[2] in ['A'..'Z']) then
     Exit(Entity('G' + Copy(Call, 2, MaxInt)));
   Result := Entities[StationValue(EntityPrefixes, Call)];
-  { Only KG4 with two letters is at the base. }
-  if (Copy(Call, 1, 3) = 'KG4') and (Length(Call.Split(['/'])[0]) <> 5) then
-    Result := Entities[PrefixValue(EntityPrefixes, 'K')];
+end;
+
+procedure TDxccHighlights.AddContact(const Call, Band: string);
+var Name: string;
+begin
+  Name := Entity(Call);
+  if Name <> '' then BandEntities.Add(Name + '=' + Band);
+end;
+
+procedure TDxccHighlights.LoadContacts(const Path: string);
+var Lines: TStringList; Line: string; Comma: Integer;
+begin
+  if not FileExists(Path) then Exit;
+  Lines := TStringList.Create;
+  try
+    Lines.LoadFromFile(Path);
+    for Line in Lines do
+    begin
+      Comma := Pos(',', Line);
+      if Comma > 1 then AddContact(Copy(Line, 1, Comma - 1), Copy(Line, Comma + 1, MaxInt));
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+function TDxccHighlights.NewOnBand(const Call, Band: string): Boolean;
+var Name: string; Index: Integer;
+begin
+  Name := Entity(Call);
+  Result := (Name <> '') and (BandEntities.Count > 0)
+    and not BandEntities.Find(Name + '=' + Band, Index);
 end;
 
 function TDxccHighlights.StationValue(List: TStringList; const Call: string): PtrInt;
@@ -327,7 +373,8 @@ begin
   Result := PrefixValue(List, First);
 end;
 
-function TDxccHighlights.Classify(const MessageText, OwnCall: string): TDxccMark;
+function TDxccHighlights.Classify(const MessageText, OwnCall: string;
+  AnyStation: Boolean): TDxccMark;
 var
   Words: TStringList;
   First, Sender, Ending: string;
@@ -340,7 +387,7 @@ begin
     if Words.Count < 2 then Exit;
     First := CallText(Words[0]);
     if (OwnCall <> '') and (First = CallText(OwnCall)) then Exit(dmOwnCall);
-    if Prefixes.Count = 0 then Exit;
+    if (Prefixes.Count = 0) and not AnyStation then Exit;
     if First = 'CQ' then
     begin
       for I := 1 to Words.Count - 1 do
@@ -348,7 +395,7 @@ begin
         Sender := CallText(Words[I]);
         if LooksLikeCall(Sender) then
         begin
-          if StationStatus(Sender) = psNew then Result := dmNewRow;
+          if AnyStation or (StationStatus(Sender) = psNew) then Result := dmNewRow;
           Exit;
         end;
       end;
@@ -356,7 +403,8 @@ begin
     else if LooksLikeCall(First) then
     begin
       Sender := CallText(Words[1]);
-      if not LooksLikeCall(Sender) or (StationStatus(Sender) <> psNew) then Exit;
+      if not LooksLikeCall(Sender) then Exit;
+      if not AnyStation and (StationStatus(Sender) <> psNew) then Exit;
       Ending := UpperCase(Words[Words.Count - 1]);
       if (Ending = 'RR73') or (Ending = '73') then Result := dmNewRow
       else Result := dmNewTail;
